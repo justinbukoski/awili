@@ -127,7 +127,8 @@ fn rc2ux_hermes_question_is_answered_in_the_message_box(cx: &mut gpui::TestAppCo
 
 /// RC2-UX (D-PUNCH S2-F15, round 6 Minor 3 for the other helpers): the parts
 /// of a Hermes reply on either side of a tool step no longer run together
-/// ("…now.Done, …"); text that already has its space is left alone.
+/// ("…now.Done, …"). A tool step starts a new paragraph even when the next
+/// text opens with a space.
 #[gpui::test]
 fn rc2ux_reply_parts_around_a_tool_step_do_not_run_together(cx: &mut gpui::TestAppContext) {
     let Some(home) =
@@ -160,7 +161,7 @@ fn rc2ux_reply_parts_around_a_tool_step_do_not_run_together(cx: &mut gpui::TestA
             .unwrap_or_default();
         assert_eq!(
             reply,
-            "Creating the file now.\n\nDone, hello.txt now exists. It says hi."
+            "Creating the file now.\n\nDone, hello.txt now exists.\n\n It says hi."
         );
         app.work.gateway_cmd_tx = None;
         handle.join().unwrap();
