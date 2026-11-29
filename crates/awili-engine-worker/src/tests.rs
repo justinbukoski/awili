@@ -2627,13 +2627,21 @@ fn rc1j_tool_started_shows_plain_words_never_json() {
 fn rc1m_fix1_a_turn_with_many_tool_rounds_completes() {
     let _g = lock();
     let mut bodies: Vec<String> = (0..8)
-        .map(|i| sse_tool_round(&[(&format!("c{i}"), "fs.read", r#"{"path":"a.txt"}"#)]))
+        .map(|i| {
+            sse_tool_round(&[(
+                &format!("c{i}"),
+                "fs.read",
+                &format!(r#"{{"path":"a{i}.txt"}}"#),
+            )])
+        })
         .collect();
     bodies.push(sse_text_final("all read"));
     let mut rig = Rig::start(bodies);
-    std::fs::write(rig.dir.path().join("a.txt"), b"hi").unwrap();
+    for i in 0..8 {
+        std::fs::write(rig.dir.path().join(format!("a{i}.txt")), b"hi").unwrap();
+    }
     rig.send(WorkCmd::Prompt {
-        text: "read it eight times".into(),
+        text: "read the eight files".into(),
         system: None,
     });
     let events = rig.until(is_turn_complete);

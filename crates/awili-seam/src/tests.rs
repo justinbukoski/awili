@@ -3016,14 +3016,18 @@ fn rc1n_a_refused_request_is_resent_with_smaller_results() {
     let lens: Vec<usize> = seen[1..].iter().map(|b| tool_len(b)).collect();
     assert!(lens.windows(2).all(|w| w[1] < w[0]), "{lens:?}");
     assert!(seen[5].contains("[Cut by Awili"));
-    // Refused at every size: the resends stop when only the marker is left
-    // and the refusal is the turn's error.
+    // Refused at every size: the resends stop when only the marker is left.
+    // RC5: the turn completed a step, so it pauses (its step kept) instead
+    // of failing; the next turn can make room.
     let mut log = ExecutionLog::open(MemLog::default(), "sess-seam").unwrap();
     let mut answers = vec![read()];
     answers.extend((0..40).map(|_| refused()));
     let (result, seen) = run_answers(&root, answers, &mut log, &mut no_dialog_expected());
     assert!(
-        matches!(&result, Err(SeamError::Transport(m)) if context_overflow_text(m)),
+        matches!(
+            &result,
+            Ok(r) if matches!(r.pause, Some(TurnPause::ContextFull { .. }))
+        ),
         "{result:?}"
     );
     assert!(seen.len() < 15, "{}", seen.len());
@@ -3448,6 +3452,7 @@ fn rc1n_fix2_every_ending_keeps_the_turns_completed_work() {
             expect: |r| matches!(r, Err(SeamError::Cancelled(StopCause::Shutdown))),
         },
         Case {
+            // RC5: a turn with a completed step pauses instead of failing.
             name: "overflow (refused at every size)",
             answers: {
                 let mut v = vec![one()];
@@ -3456,7 +3461,7 @@ fn rc1n_fix2_every_ending_keeps_the_turns_completed_work() {
             },
             host: ending(None, false),
             fail_log_after_records: None,
-            expect: |r| matches!(r, Err(SeamError::Transport(m)) if context_overflow_text(m)),
+            expect: |r| matches!(r, Ok(rep) if matches!(rep.pause, Some(TurnPause::ContextFull { .. }))),
         },
         Case {
             name: "provider error body",
