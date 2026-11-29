@@ -202,41 +202,26 @@ pub(crate) fn compact_metric(part: &str) -> Vec<String> {
 /// ([`DRAWN_FOOTERS`]): the words it laid out, as the reply shows them.
 pub(crate) fn footer_line(text: SharedString) -> gpui::Div {
     use crate::theme;
-    let metrics: Vec<_> = text
-        .split(" · ")
-        .flat_map(compact_metric)
-        .map(gpui::StyledText::new)
-        .collect();
+    let drawn = gpui::StyledText::new(text.split(" · ").flat_map(compact_metric).collect::<Vec<_>>().join(" · "));
     #[cfg(test)]
-    DRAWN_FOOTERS.with(|d| {
-        d.borrow_mut()
-            .push(metrics.iter().map(|m| m.layout().clone()).collect())
-    });
+    DRAWN_FOOTERS.with(|d| d.borrow_mut().push(drawn.layout().clone()));
+    // Measure and paint the metadata as one text layout. Individual flex
+    // items capped at a percentage can be measured before their parent has
+    // a definite width, which wraps each metric into a column of letters.
     gpui::div()
-        // The transcript's intrinsic height pass needs the same definite
-        // width used to paint the wrapped footer. An auto-width block can
-        // measure this long line at min-content width, reserving a tall blank
-        // tail below the reply even though its children paint at full width.
         .w_full()
+        .min_w_0()
         .text_size(theme::z(theme::LABEL_SIZE))
         .text_color(theme::p().muted)
         .px(theme::z(theme::SPACE_M))
-        .flex()
-        .flex_wrap()
-        .gap_x(theme::z(theme::SPACE_M))
-        .gap_y(theme::z(4.))
-        .children(
-            metrics
-                .into_iter()
-                .map(|metric| gpui::div().flex_none().max_w_full().child(metric)),
-        )
+        .child(drawn)
 }
 
 #[cfg(test)]
 thread_local! {
     /// RC2-R1G3: the layout of every reply footer drawn on this thread, in
     /// draw order (a test clears it, then reads the frame it draws).
-    pub(crate) static DRAWN_FOOTERS: std::cell::RefCell<Vec<Vec<gpui::TextLayout>>> =
+    pub(crate) static DRAWN_FOOTERS: std::cell::RefCell<Vec<gpui::TextLayout>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -247,15 +232,8 @@ pub(crate) fn drawn_footers() -> Vec<String> {
     DRAWN_FOOTERS.with(|d| {
         d.borrow()
             .iter()
-            .filter_map(|layouts| {
-                layouts
-                    .iter()
-                    .map(|layout| {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| layout.text()))
-                            .ok()
-                    })
-                    .collect::<Option<Vec<_>>>()
-                    .map(|parts| parts.join(" · "))
+            .filter_map(|layout| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| layout.text())).ok()
             })
             .collect()
     })

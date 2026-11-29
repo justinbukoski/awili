@@ -584,11 +584,7 @@ fn inline_blocking_completed_reply_has_no_blank_scroll_tail(cx: &mut gpui::TestA
                 let drawn =
                     crate::run_footer::DRAWN_FOOTERS.with(|d| d.borrow().last().unwrap().clone());
                 assert_eq!(
-                    drawn
-                        .iter()
-                        .map(|layout| layout.text())
-                        .collect::<Vec<_>>()
-                        .join(" · "),
+                    drawn.text(),
                     footer
                         .split(" · ")
                         .flat_map(crate::run_footer::compact_metric)
@@ -596,22 +592,27 @@ fn inline_blocking_completed_reply_has_no_blank_scroll_tail(cx: &mut gpui::TestA
                         .join(" · "),
                     "complete footer, including folder suffix"
                 );
-                let actual_metrics: Vec<_> = drawn.iter().map(|layout| layout.text()).collect();
+                let drawn_text = drawn.text();
+                let actual_metrics: Vec<_> = drawn_text.split(" · ").collect();
                 for expected in ["In 12,345", "Out 678", "Cached 10,000"] {
                     assert!(
-                        actual_metrics.iter().any(|metric| metric == expected),
+                        actual_metrics.iter().any(|metric| *metric == expected),
                         "{actual_metrics:?}"
                     );
                 }
-                assert!(!actual_metrics.iter().any(|metric| metric == ")"));
-                let bounds = drawn
-                    .iter()
-                    .map(|layout| layout.bounds())
-                    .reduce(|a, b| a.union(&b))
-                    .unwrap();
+                assert!(!actual_metrics.iter().any(|metric| *metric == ")"));
+                let bounds = drawn.bounds();
                 assert!(
                     bounds.left() >= reply.left() && bounds.right() <= reply.right() + px(1.),
                     "footer must fit horizontally: {bounds:?} / {reply:?}"
+                );
+                assert!(
+                    bounds.bottom() <= last.top() + px(1.),
+                    "footer must not overlap the following control: {bounds:?} / {last:?}"
+                );
+                assert!(
+                    bounds.size.height <= crate::theme::z(crate::theme::LABEL_SIZE * 8.),
+                    "footer must wrap as words, rather than narrow columns: {bounds:?}"
                 );
                 if width == 600. {
                     assert!(
