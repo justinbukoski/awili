@@ -1747,7 +1747,7 @@ fn crashed_log_surfaces_recovery_and_turn_ids_never_alias() {
         AwiliEngineWorker::with_transport(cfg, authority(), Box::new(script.clone())).unwrap();
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
     let (ev_tx, events) = async_channel::unbounded();
-    let _handle = awili_work::spawn_worker(
+    let handle = awili_work::spawn_worker(
         Box::new(worker),
         WorkerContext {
             workdir: dir.path().display().to_string(),
@@ -1862,6 +1862,7 @@ fn crashed_log_surfaces_recovery_and_turn_ids_never_alias() {
         }
     }
     drop(cmd_tx);
+    handle.join().unwrap();
     assert!(
         recovery_lines
             .iter()
@@ -1892,6 +1893,51 @@ fn crashed_log_surfaces_recovery_and_turn_ids_never_alias() {
         1,
         "the crashed id is never reused: {turn_ids:?}"
     );
+
+    // A fresh worker over the same log does not ask for the same consent.
+    assert_eq!(
+        recs.iter()
+            .filter(|r| matches!(r, awili_engine_log::schema::LogRecordV1::RecoveryAcknowledged { .. }))
+            .count(),
+        1
+    );
+    let script = Script::new(vec![sse_text_final("after restart")]);
+    let cfg = AwiliEngineConfig::new(
+        "http://unused",
+        "test-model",
+        log_path,
+        dir.path().join("grants.jsonl"),
+    );
+    let worker =
+        AwiliEngineWorker::with_transport(cfg, authority(), Box::new(script.clone())).unwrap();
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+    let (ev_tx, events) = async_channel::unbounded();
+    let handle = awili_work::spawn_worker(
+        Box::new(worker),
+        WorkerContext {
+            workdir: dir.path().display().to_string(),
+            cmd_rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            events: ev_tx,
+        },
+    );
+    cmd_tx
+        .send(WorkCmd::Prompt {
+            text: "after restart".into(),
+            system: None,
+        })
+        .unwrap();
+    loop {
+        match events.recv_blocking().expect("worker alive") {
+            WorkEvent::ApprovalRequested { .. } => panic!("repeated recovery approval"),
+            WorkEvent::TurnComplete => break,
+            WorkEvent::Failed(message) => panic!("restart failed: {message}"),
+            _ => {}
+        }
+    }
+    drop(cmd_tx);
+    handle.join().unwrap();
+    assert_eq!(script.sent().len(), 1);
 }
 
 // ============================================================================

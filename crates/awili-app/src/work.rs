@@ -4038,6 +4038,7 @@ impl AwiliApp {
         crate::local_first::retire_other_lane_worker(&mut self.work);
 
         self.work.panel = RunPanel::default();
+        self.work.text_break_due = false;
 
         self.work.error_presentation = None;
         self.work.outputs.clear();
@@ -7011,13 +7012,13 @@ impl AwiliApp {
     }
 
     /// RC2-UX (D-PUNCH S2-F15): `text` with a paragraph break in front when
-    /// a tool step or a card came since the reply's last text and neither
-    /// side already has the space (the Hermes gateway and the in-app engine
-    /// send the parts with nothing between them).
+    /// a tool step or a card came since the reply's last text. Keep the
+    /// break pending across whitespace-only deltas.
     pub(crate) fn with_text_break(&mut self, text: String) -> String {
-        if !std::mem::take(&mut self.work.text_break_due) {
+        if !self.work.text_break_due || text.trim().is_empty() {
             return text;
         }
+        self.work.text_break_due = false;
         let conv_id = self.work_conv_id();
         let before = self
             .work
@@ -7027,16 +7028,14 @@ impl AwiliApp {
                     .get(&conv_id)?
                     .convo
                     .message(idx)
-                    .map(|m| m.text.clone())
+                    .map(|m| m.text.as_str())
             })
             .unwrap_or_default();
-        if before.is_empty()
-            || before.ends_with(char::is_whitespace)
-            || text.starts_with(char::is_whitespace)
-        {
+        let padding = paragraph_padding(before, &text);
+        if padding.is_empty() {
             text
         } else {
-            format!("\n\n{text}")
+            format!("{padding}{text}")
         }
     }
 
@@ -11168,6 +11167,24 @@ pub(crate) fn taken_back(text: &str, shown: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn paragraph_padding(before: &str, next: &str) -> &'static str {
+    let trailing = before.trim_end_matches([' ', '\t', '\r', '\n']);
+    if trailing.is_empty() {
+        return "";
+    }
+    let boundary = before[trailing.len()..]
+        .chars()
+        .chain(next.chars().take_while(|c| matches!(c, ' ' | '\t' | '\r' | '\n')))
+        .filter(|&c| c == '\n')
+        .take(2)
+        .count();
+    match boundary {
+        0 => "\n\n",
+        1 => "\n",
+        _ => "",
+    }
+}
+
 fn work_event_to_updates(ev: WorkEvent) -> Vec<WorkUpdate> {
     match ev {
         WorkEvent::ApprovalDelivery { id, delivered } => {
@@ -11320,7 +11337,10 @@ fn work_event_to_updates(ev: WorkEvent) -> Vec<WorkUpdate> {
                 description.unwrap_or_else(|| "The agent is requesting approval.".to_string());
             // RC2-UX (D-PUNCH S2-F09): plain words on the card and in the chat.
             let desc = plain_approval_text(&desc);
-            let notice = if command.is_empty() {
+            let notice = if approval_id.as_deref() == Some("recovery-gate") {
+                "\n> **\u{26A0} Approval needed:** Check the unfinished steps in the approval card.\n\n"
+                    .to_string()
+            } else if command.is_empty() {
                 format!("\n> **\u{26A0} Approval needed:** {desc}\n")
             } else {
                 format!("\n> **\u{26A0} Approval needed:** {desc}\n> ```\n> {command}\n> ```\n")
@@ -13070,6 +13090,32 @@ fn step_row(index: usize, step: &ProgressStep) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paragraph_padding_separates_text_across_tool_steps() {
+        use super::paragraph_padding;
+        assert_eq!(paragraph_padding("Checking. ", " Found it."), "\n\n");
+        assert_eq!(paragraph_padding("Checking.\n", "Found it."), "\n");
+        assert_eq!(paragraph_padding("Checking.\r\n", "\r\n- Found it."), "");
+        assert_eq!(paragraph_padding("", "First reply."), "");
+    }
+
+    #[test]
+    fn recovery_notice_keeps_details_on_the_approval_card() {
+        use super::*;
+        let details = "Check the unfinished command.\nThe pull is still running.";
+        let updates = work_event_to_updates(WorkEvent::ApprovalRequested {
+            approval_id: Some("recovery-gate".into()),
+            command: None,
+            description: Some(details.into()),
+            allow_permanent: false,
+            risk: ApprovalRisk::Privileged,
+        });
+        assert!(matches!(&updates[0], WorkUpdate::Token(note)
+            if note.contains("approval card") && !note.contains("pull")));
+        assert!(matches!(&updates[1], WorkUpdate::Event(RunEvent::Approval(card))
+            if card.prompt.as_deref().is_some_and(|prompt| prompt.contains("pull"))));
+    }
+
     // ---- P3a acceptance (1), (4), (5): app-side gating and denial rendering ----
 
     fn card(risk: Option<&str>) -> super::ApprovalCard {

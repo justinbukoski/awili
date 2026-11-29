@@ -36,6 +36,22 @@ impl AwiliApp {
             return;
         }
         let conv = self.sidebar.active_id().to_string();
+        if self.work.running
+            && self.work.conv_id.as_deref() == Some(conv.as_str())
+            && is_run_status_request(self.composer.read(cx).text())
+            && self.search_store.as_ref().is_none_or(|store| {
+                store.get_staged_attachments(&conv).is_ok_and(|files| files.is_empty())
+            })
+        {
+            self.composer.update(cx, |composer, cx| {
+                composer.take();
+                cx.notify();
+            });
+            self.invalidate_dictation();
+            let status = self.busy_run_status(&conv);
+            self.show_info_toast(status, cx);
+            return;
+        }
         if self.work.send_queue.queued_count(&conv) >= MAX_QUEUED {
             self.show_toast(
                 "Too many messages are waiting. Cancel one or wait for the run.",
@@ -96,6 +112,31 @@ impl AwiliApp {
             self.work.send_queue.watching = Some(conv);
         }
         cx.notify();
+    }
+
+    fn busy_run_status(&self, conv: &str) -> String {
+        use crate::work::{RowKind, ToolCallStatus};
+
+        let panel = &self.work.panel;
+        let phase = if panel.credential.is_some() {
+            "Waiting for credentials.".to_string()
+        } else if let Some(hold) = self.send_queue_hold(conv) {
+            hold.to_string()
+        } else if let Some(tool) = panel.tool_calls.iter().rev().find(|call| {
+            call.kind == RowKind::Tool && call.status == ToolCallStatus::Running
+        }) {
+            format!("Waiting for {}.", tool.title())
+        } else if panel.streamed.is_empty() {
+            "Working. No reply text yet.".to_string()
+        } else {
+            "Working. Reply text has started.".to_string()
+        };
+        let elapsed = self.work.run_started.map_or(String::new(), |start| {
+            let seconds = start.elapsed().as_secs();
+            format!(" Elapsed {}m {:02}s.", seconds / 60, seconds % 60)
+        });
+        let queued = self.work.send_queue.queued_count(conv);
+        format!("{phase}{elapsed} Queued messages {queued}.")
     }
 
     /// The helper `conv`'s next message would use right now.
@@ -606,4 +647,14 @@ fn item_label(item: &QueueItem) -> String {
         1 => format!("{text} (1 file)"),
         n => format!("{text} ({n} files)"),
     }
+}
+
+fn is_run_status_request(text: &str) -> bool {
+    matches!(
+        text.trim()
+            .trim_end_matches(['?', '.', '!'])
+            .to_ascii_lowercase()
+            .as_str(),
+        "/status" | "update me" | "what's the status" | "what’s the status" | "what is the status"
+    )
 }

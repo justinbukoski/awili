@@ -52,6 +52,11 @@ use awili_work::{EngineWorker, WorkCmd, WorkEvent, WorkerContext};
 /// visible addition rather than a silent assumption (Codex P0-5).
 pub const CHAT_COMPLETIONS: &str = "chat-completions";
 
+fn paused_tail(text: &str, pause: &awili_seam::TurnPause) -> String {
+    let sep = if text.trim().is_empty() { "" } else { "\n\n" };
+    format!("{sep}> {}", pause.plain())
+}
+
 /// How long to wait on one blocking approval poll before re-checking the
 /// cancel flag. Cancellation must be observed even when no `WorkCmd`
 /// arrives (Codex P0-1).
@@ -785,6 +790,13 @@ impl TurnHost for ChannelHost<'_> {
     /// folder; a council member (any folder) has none.
     fn relative_paths_mean_the_folder(&self) -> bool {
         !self.any_folder
+    }
+
+    fn job_poll_waiting(&mut self) {
+        let _ = self.events.send_blocking(WorkEvent::StatusUpdate {
+            kind: Some("detached_jobs".into()),
+            message: Some("Waiting to check a running detached job again.".into()),
+        });
     }
 
     fn tool_dispatching(&mut self, call_id: &str, floor: RiskClass) {
@@ -1613,6 +1625,7 @@ impl EngineWorker for AwiliEngineWorker {
         // prompts are HELD behind an explicit acknowledgement, not merely
         // warned past. The summary is what the acknowledgement card shows.
         let mut recovery_gate: Vec<String> = Vec::new();
+        let mut uncertain_intent_ids = Vec::new();
         // RC1-N-FIX2: the log as found at startup, for the crash path below.
         let startup_records = {
             use awili_engine_log::grant_service::GrantStoreAccess as _;
@@ -1638,12 +1651,29 @@ impl EngineWorker for AwiliEngineWorker {
                     return;
                 }
             };
+            let acknowledged: std::collections::HashSet<&str> = session_records
+                .iter()
+                .filter_map(|record| match record {
+                    awili_engine_log::schema::LogRecordV1::RecoveryAcknowledged { intent_ids } => {
+                        Some(intent_ids.as_slice())
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .map(String::as_str)
+                .collect();
             for turn in
                 awili_engine_log::replay::classify_with_grants(&session_records, &grant_records)
             {
                 for intent in &turn.intents {
                     // RC2-GEMMA8 (S-N1): the line names what the step was
                     // working on (its file, else its command), in plain words.
+                    if intent.status == awili_engine_log::replay::IntentStatus::Uncertain {
+                        if acknowledged.contains(intent.intent_id.as_str()) {
+                            continue;
+                        }
+                        uncertain_intent_ids.push(intent.intent_id.clone());
+                    }
                     let line = recovery_line(intent);
                     if let Some(line) = line {
                         recovery_gate.push(line.clone());
@@ -1744,6 +1774,9 @@ impl EngineWorker for AwiliEngineWorker {
                 None,
             ),
         };
+
+        let mut recovered_jobs = awili_seam::recovered_shell_jobs(&startup_records);
+        let mut announced_recovered_jobs = false;
 
         // RC2-R617: commands that arrived while a warm-up read (taken first),
         // and the MCP status lines a warm-up's turn-open produced (shown with
@@ -1897,6 +1930,14 @@ impl EngineWorker for AwiliEngineWorker {
                             }
                             continue;
                         }
+                        if !uncertain_intent_ids.is_empty() {
+                            let ids = std::mem::take(&mut uncertain_intent_ids);
+                            if let Err(error) = log.acknowledge_recovery(ids) {
+                                eprintln!("awili-engine-worker: recovery acknowledgement failed: {error:?}");
+                                let _ = ctx.events.send_blocking(WorkEvent::Failed(LOG_WRITE_FAILED.into()));
+                                return;
+                            }
+                        }
                         recovery_gate.clear();
                     }
                     // Ship-fix P0-3: the CURRENT directives/recall pin
@@ -1914,7 +1955,6 @@ impl EngineWorker for AwiliEngineWorker {
                         }
                         None => (None, None),
                     };
-                    history.set_preamble(system);
                     // RC2-R1F6 (usability RC2 round 1, N5: warm Gemma turns
                     // took 8-9 s to first text). The recalled notes open
                     // this turn's user message AND STAY there in the kept
@@ -2071,6 +2111,37 @@ impl EngineWorker for AwiliEngineWorker {
                             });
                         },
                     );
+                    let mut system = system;
+                    if !recovered_jobs.is_empty() {
+                        let ids = recovered_jobs
+                            .iter()
+                            .rev()
+                            .take(12)
+                            .map(String::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let preamble = system.get_or_insert_with(String::new);
+                        if !preamble.is_empty() {
+                            preamble.push_str("\n\n");
+                        }
+                        preamble.push_str(&format!(
+                            "[Awili recovered detached mac-shell job receipts for this Workshop. \
+                             Most recent unresolved IDs: {ids}. Current status is unknown. If \
+                             relevant to the request, check status with mac-shell.job_status. \
+                             Check the existing ID before considering a relaunch.]"
+                        ));
+                        if !announced_recovered_jobs {
+                            let _ = ctx.events.send_blocking(WorkEvent::StatusUpdate {
+                                kind: Some("detached_jobs".into()),
+                                message: Some(format!(
+                                    "Recovered {} detached job receipt(s). Current status is unknown.",
+                                    recovered_jobs.len(),
+                                )),
+                            });
+                            announced_recovered_jobs = true;
+                        }
+                    }
+                    history.set_preamble(system);
                     let result = run_turn(
                         &authority,
                         transport.as_mut(),
@@ -2088,6 +2159,12 @@ impl EngineWorker for AwiliEngineWorker {
                         &turn_id,
                         &mut history,
                     );
+                    if !recovered_jobs.is_empty() {
+                        if let Ok((records, _)) = log.read_records() {
+                            let unresolved = awili_seam::recovered_shell_jobs(&records);
+                            recovered_jobs.retain(|id| unresolved.contains(id));
+                        }
+                    }
                     // RC1-O-FIX6 (whole-slice review P2): a call that was
                     // dispatched but never delivered its result (the turn was
                     // cancelled, or its stream closed) may still have changed
@@ -2104,13 +2181,24 @@ impl EngineWorker for AwiliEngineWorker {
                     let disconnected = host_io.disconnected;
                     match result {
                         Ok(report) => {
+                            let mut output = report.final_text;
+                            if let Some(pause) = &report.pause {
+                                let held = host_io.channel_split.flush();
+                                let tail = paused_tail(&output, pause);
+                                if host_io.send_pieces(held).is_err()
+                                    || host_io.send(WorkEvent::Token(tail.clone())).is_err()
+                                {
+                                    return;
+                                }
+                                output.push_str(&tail);
+                            }
                             // Terminal vocabulary (Codex P0-2): status +
                             // output, THEN the turn boundary.
                             if ctx
                                 .events
                                 .send_blocking(WorkEvent::TurnCompleted {
                                     status: RunStatus::Completed,
-                                    output: Some(report.final_text.clone()),
+                                    output: Some(output),
                                     cost_usd: None,
                                     context_percent: None,
                                 })

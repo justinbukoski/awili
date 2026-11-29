@@ -13,6 +13,37 @@ use serde::{Deserialize, Serialize};
 /// version (skip + count, never error).
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// Resolved identity for MCP results that are used for lifecycle recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToolV1 {
+    pub origin: String,
+    pub name: String,
+    pub descriptor_digest: [u8; 32],
+}
+
+impl From<&awili_engine::identity::ToolIdentity> for McpToolV1 {
+    fn from(tool: &awili_engine::identity::ToolIdentity) -> Self {
+        Self {
+            origin: tool.origin.origin.clone(),
+            name: tool.name.clone(),
+            descriptor_digest: tool.descriptor_digest.0,
+        }
+    }
+}
+
+impl McpToolV1 {
+    pub fn identity_digest(&self) -> String {
+        use awili_engine::identity::{DescriptorDigest, ToolIdentity, ToolOrigin};
+        ToolIdentity::new(
+            ToolOrigin::new(&self.origin),
+            &self.name,
+            DescriptorDigest(self.descriptor_digest),
+        )
+        .digest_hex()
+    }
+}
+
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t")]
 pub enum LogRecordV1 {
@@ -84,6 +115,10 @@ pub enum LogRecordV1 {
     DispatchFinalized {
         intent_id: String,
         ok: bool,
+        /// Resolved MCP origin from the dispatch authorization. Older records
+        /// and builtin results have no origin here.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_tool: Option<McpToolV1>,
         /// Result content (or error text), preserved for the transcript.
         content: String,
     },
@@ -184,6 +219,10 @@ pub enum LogRecordV1 {
         total: u64,
     },
 
+    /// The owner acknowledged interrupted work. The outcome remains unknown.
+    #[serde(rename = "recovery_acknowledged")]
+    RecoveryAcknowledged { intent_ids: Vec<String> },
+
     /// Periodic recovery accelerator: serialized TurnState DTO. Opaque JSON
     /// here; the writer validates on restore.
     #[serde(rename = "checkpoint")]
@@ -199,7 +238,7 @@ pub enum LogRecordV1 {
 /// the same schema version: readers skip and count it (the contract at
 /// [`SCHEMA_VERSION`]). A frame with a known tag that fails to decode is
 /// still corrupt.
-pub const KNOWN_RECORD_TAGS: [&str; 14] = [
+pub const KNOWN_RECORD_TAGS: [&str; 15] = [
     "header",
     "turn_opened",
     "event",
@@ -212,6 +251,7 @@ pub const KNOWN_RECORD_TAGS: [&str; 14] = [
     "migration_alias",
     "install_transition",
     "store_migrated",
+    "recovery_acknowledged",
     "checkpoint",
     "turn_closed",
 ];

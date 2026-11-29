@@ -732,7 +732,7 @@ struct AwiliApp {
     hovered_row: Option<usize>,
     /// The `✓ Copied` chip state (spec §1).
     copied: CopiedFlash,
-    /// Timer-driven phase for the pre-reply breathing bullet. GPUI's
+    /// Timer-driven phase for the active Working indicator. GPUI's
     /// `with_animation` wrapper does not paint reliably inside transcript rows
     /// on the pinned fork, so the active turn advances this explicit phase.
     thinking_phase: u8,
@@ -1732,29 +1732,20 @@ fn action_chip(
     }
 }
 
-/// Awili's thinking indicator — present from turn start until the first visible
-/// token. Chat and jobs paint the same blue kit part as the design reference.
+/// The blue indicator for a Workshop run that is working or waiting on tools.
 fn activity_pulse(phase: u8) -> ui::ThinkingDot {
     ui::ThinkingDot::new(phase)
 }
 
-/// Whether an assistant row still has no paintable reply body.
-///
-/// Providers may emit leading whitespace before their first visible token.
-/// `raw.is_empty()` therefore stops being a reliable pre-first-token test even
-/// though the markdown plan is still empty and the bubble would paint blank.
+/// Whether the active reply is still working without requiring user input.
 fn should_show_activity_pulse(
     row: &MessageRow,
     streaming: bool,
     active_response_row: bool,
-    waiting_for_output: bool,
+    waiting_for_user: bool,
     errored: bool,
 ) -> bool {
-    row.role == Role::Assistant
-        && streaming
-        && active_response_row
-        && waiting_for_output
-        && !errored
+    row.role == Role::Assistant && streaming && active_response_row && !waiting_for_user && !errored
 }
 
 /// Top and height of the conversation scrollbar thumb, in device pixels.
@@ -7189,11 +7180,12 @@ impl AwiliApp {
         }
     }
 
-    /// Whether any live turn still needs the pre-reply thinking bullet.
-    fn any_turn_waiting_for_visible_text(&self) -> bool {
+    /// Whether the active conversation is displaying the Working indicator.
+    fn shows_working_indicator(&self) -> bool {
         self.mode == Mode::Work
             && self.work.running
-            && self.work.waiting_for_stream_output
+            && self.work.panel.approval.is_none()
+            && self.work.panel.error.is_none()
             && self
                 .work
                 .conv_id
@@ -7252,7 +7244,7 @@ impl AwiliApp {
                     }
                     // Keep the timer alive across visible retry notices, but
                     // repaint only while at least one bullet is on screen.
-                    if app.any_turn_waiting_for_visible_text() {
+                    if app.shows_working_indicator() {
                         app.thinking_phase = activity_pulse(app.thinking_phase).next();
                         cx.notify();
                     }
@@ -10419,14 +10411,12 @@ impl AwiliApp {
         let job_owns_row = self.work.running
             && self.work.conv_id.as_deref() == Some(conv_id.as_str())
             && self.work.stream_row_idx == Some(idx);
-        let (active_response_row, waiting_for_output) =
-            (job_owns_row, self.work.waiting_for_stream_output);
         let show_activity = should_show_activity_pulse(
             row,
             streaming,
-            active_response_row,
-            waiting_for_output,
-            errored,
+            job_owns_row,
+            self.work.panel.approval.is_some(),
+            errored || self.work.panel.error.is_some(),
         );
         // The bubble body: the markdown plan (an activity pulse while empty).
         let body: gpui::AnyElement = if show_activity && row.plan.is_empty() {
@@ -10465,6 +10455,17 @@ impl AwiliApp {
                     })
                     .child(label),
             )
+            .children(show_activity.then(|| {
+                div()
+                    .id(("work-working", idx))
+                    .flex()
+                    .items_center()
+                    .gap(theme::z(6.))
+                    .text_size(theme::z(theme::LABEL_SIZE))
+                    .text_color(theme::p().muted)
+                    .child(activity_pulse(self.thinking_phase))
+                    .child("Working")
+            }))
             .children(speaker)
             .when(is_user, |d| d.children(copy));
 
@@ -10598,7 +10599,6 @@ impl AwiliApp {
             // content under the reading anchor instead of shoving it down.
             row_div
                 .child(role_header)
-                .children(show_activity.then(|| activity_pulse(self.thinking_phase)))
                 .children((!row.plan.is_empty()).then_some(bubble))
                 .children(fold)
                 // RC2-R1F5: a reply that ran in another folder says which.
@@ -15919,65 +15919,16 @@ mod message_action_tests {
     }
 
     #[test]
-    fn thinking_indicator_survives_leading_provider_whitespace() {
-        let empty = view_of(&[(Role::Assistant, "")]);
-        assert!(should_show_activity_pulse(
-            &empty.rows[0],
-            true,
-            true,
-            true,
-            false
-        ));
-
-        let whitespace = view_of(&[(Role::Assistant, "  \n")]);
-        assert!(
-            should_show_activity_pulse(&whitespace.rows[0], true, true, true, false),
-            "whitespace has no paintable markdown body"
-        );
-
-        let visible = view_of(&[(Role::Assistant, "answer")]);
-        assert!(!should_show_activity_pulse(
-            &visible.rows[0],
-            true,
-            true,
-            false,
-            false
-        ));
-        assert!(should_show_activity_pulse(
-            &visible.rows[0],
-            true,
-            true,
-            true,
-            false
-        ));
-        assert!(!should_show_activity_pulse(
-            &empty.rows[0],
-            false,
-            true,
-            true,
-            false
-        ));
-        assert!(!should_show_activity_pulse(
-            &empty.rows[0],
-            true,
-            false,
-            true,
-            false
-        ));
-        assert!(!should_show_activity_pulse(
-            &empty.rows[0],
-            true,
-            true,
-            false,
-            false
-        ));
-        assert!(!should_show_activity_pulse(
-            &empty.rows[0],
-            true,
-            true,
-            true,
-            true
-        ));
+    fn working_indicator_stays_visible_after_text_until_input_or_completion() {
+        for text in ["", "  \n", "A progress update."] {
+            let view = view_of(&[(Role::Assistant, text)]);
+            let row = &view.rows[0];
+            assert!(should_show_activity_pulse(row, true, true, false, false));
+            assert!(!should_show_activity_pulse(row, true, true, true, false));
+            assert!(!should_show_activity_pulse(row, false, true, false, false));
+            assert!(!should_show_activity_pulse(row, true, false, false, false));
+            assert!(!should_show_activity_pulse(row, true, true, false, true));
+        }
     }
 
     #[test]

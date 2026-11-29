@@ -56,8 +56,11 @@ pub mod any_folder;
 /// host-controlled accepted-roots record the MCP leg reads its epoch from.
 pub mod executor;
 mod recovery;
+mod runaway;
+mod shell_job_polls;
 pub use recovery::{
-    RECOVERED_FAILED_LABEL, RECOVERED_WORK_LABEL, recover_completed_work, recovered_work_note,
+    RECOVERED_FAILED_LABEL, RECOVERED_WORK_LABEL, recover_completed_work, recovered_shell_jobs,
+    recovered_work_note,
 };
 mod wire_names;
 mod schema_text;
@@ -506,13 +509,8 @@ pub use executor::{
 /// that `run_turn` appends to.
 pub use awili_engine::context::ContextHistory as SessionHistory;
 
-/// Hard bound on model rounds (initial + continuations) per turn. RC1-M-FIX1
-/// (owner design principle, 2026-10-03): 4 stopped the in-app engine after
-/// three tool rounds — live, Gemma's "I need to take an outage on hostd" ended
-/// "round bound (4) exceeded" while it was still looking things up, where
-/// Claude Code goes on. 24 leaves room for a memory lookup, a few reads and
-/// the answer; it remains a runaway guard, not a working limit.
-pub const MAX_ROUNDS: usize = 24;
+/// Progress-based pauses retain completed tool work for the next turn.
+pub use runaway::{REPEAT_LIMIT, ROUND_BACKSTOP, STALL_LIMIT, TurnPause};
 
 /// Typed seam failures. Never a panic; never a synthesized success.
 #[derive(Debug, thiserror::Error)]
@@ -727,6 +725,8 @@ pub trait TurnHost {
     /// ran may have changed files even when it then returned an error).
     /// Default: nothing.
     fn tool_dispatching(&mut self, _call_id: &str, _floor: RiskClass) {}
+    /// A confirmed running detached job is due to be checked again shortly.
+    fn job_poll_waiting(&mut self) {}
     /// Called around the C4 compaction cycle so compaction is never silent
     /// (D2-u1 P1). Default: nothing (the offline suite ignores it).
     fn compaction_started(&mut self) -> Result<(), ObserverGone> {
@@ -925,6 +925,8 @@ pub struct TurnReport {
     pub replay: Vec<TurnRecovery>,
     /// Raw request bodies sent, in order (fixture-shape assertions).
     pub requests: Vec<String>,
+    /// Reason a completed turn paused, if any.
+    pub pause: Option<TurnPause>,
 }
 
 // -- C4 context assembly (replaces the C2-u5 interim transcript ledger) ------
@@ -3158,6 +3160,7 @@ pub fn finalized_calls(records: &[awili_engine_log::schema::LogRecordV1]) -> Vec
             intent_id,
             ok,
             content,
+            ..
         } = r
         {
             if let Some(&i) = by_intent.get(intent_id.as_str()) {
@@ -3350,17 +3353,11 @@ where
 
     let mut rounds = 0usize;
     let mut retried_cut = false;
+    // RC5: what pauses a turn that stopped making progress (no flat cap).
+    let mut guard = runaway::RunawayGuard::new();
+    let mut shell_polls = shell_job_polls::ShellJobPolls::default();
     loop {
         rounds += 1;
-        if rounds > MAX_ROUNDS {
-            let report = close_and_report(
-                log, turn_id, "failed", trace, requests, &state, rounds, closed,
-            )?;
-            return Err(SeamError::TurnFailed {
-                reason: format!("round bound ({MAX_ROUNDS}) exceeded"),
-                report: Box::new(report),
-            });
-        }
         let tools = if let Some(turn) = catalog.as_ref() {
             validate_catalog_turn(&registry, roots, turn)?;
             catalog_advertised_tools(&registry, &turn.selected, projection_window, model)?
@@ -3402,7 +3399,20 @@ where
         let round_trace = trace.len();
         let (raw, live) = loop {
             let messages =
-                context_messages(history, &profile, transport, model, &mut requests, host_io)?;
+                match context_messages(history, &profile, transport, model, &mut requests, host_io) {
+                    Ok(messages) => messages,
+                    Err(SeamError::Context(message))
+                        if guard.rounds() > 0
+                            && (message.to_ascii_lowercase().contains("over budget")
+                                || context_overflow_text(&message)) =>
+                    {
+                        let pause = TurnPause::ContextFull { window_tokens };
+                        return pause_turn(
+                            log, turn_id, trace, requests, state, rounds, closed, host_io, pause,
+                        );
+                    }
+                    Err(error) => return Err(error),
+                };
             let mut body = if rounds == 1 {
                 serde_json::json!({
                     "model": model,
@@ -3485,6 +3495,12 @@ where
                     return Err(SeamError::Cancelled(StopCause::Cancelled));
                 }
                 continue;
+            }
+            if refused && guard.rounds() > 0 {
+                let pause = TurnPause::ContextFull { window_tokens };
+                return pause_turn(
+                    log, turn_id, trace, requests, state, rounds, closed, host_io, pause,
+                );
             }
             // RC2-GEMMA4 (R7-A3): a text-only reply the server cut off (the
             // body ended without its end marker; nothing was cancelled and
@@ -3624,14 +3640,23 @@ where
                             )?;
                             results.push(record);
                         }
+                        let raw = results.clone();
                         let fitted =
                             fit_exchange(history, &profile, &assistant_text, &calls, results);
+                        let pause = guard.observe(&assistant_text, &calls, &raw, &fitted);
                         history
                             .push_exchange(assistant_text, calls, fitted)
                             .map_err(|e| SeamError::Context(e.to_string()))?;
                         push_new_blobs(history, &trace, &mut blob_cursor);
                         match last_action {
-                            NextAction::RequestContinuation => continue,
+                            NextAction::RequestContinuation => match pause {
+                                Some(pause) => {
+                                    return pause_turn(
+                                        log, turn_id, trace, requests, state, rounds, closed, host_io, pause,
+                                    );
+                                }
+                                None => continue,
+                            },
                             NextAction::Done => {
                                 return finish(
                                     log, turn_id, trace, requests, state, rounds, closed,
@@ -3656,6 +3681,16 @@ where
                     &assistant_text,
                     &calls,
                 ) {
+                    if guard.rounds() > 0 {
+                        if !assistant_text.trim().is_empty() {
+                            history.push_exchange(assistant_text, vec![], vec![])
+                                .map_err(|e| SeamError::Context(e.to_string()))?;
+                        }
+                        let pause = TurnPause::ContextFull { window_tokens };
+                        return pause_turn(
+                            log, turn_id, trace, requests, state, rounds, closed, host_io, pause,
+                        );
+                    }
                     return Err(SeamError::Context(
                         "cannot fit: the tool calls leave no room for their results".into(),
                     ));
@@ -3698,13 +3733,22 @@ where
                         )?;
                     }
                     // RC1-N (pre-review P2): every completed batch is fitted.
+                    let raw = results.clone();
                     let results = fit_exchange(history, &profile, &assistant_text, &calls, results);
+                    let pause = guard.observe(&assistant_text, &calls, &raw, &results);
                     history
                         .push_exchange(assistant_text, calls, results)
                         .map_err(|e| SeamError::Context(e.to_string()))?;
                     push_new_blobs(history, &trace, &mut blob_cursor);
                     match last_action {
-                        NextAction::RequestContinuation => continue,
+                        NextAction::RequestContinuation => match pause {
+                            Some(pause) => {
+                                return pause_turn(
+                                    log, turn_id, trace, requests, state, rounds, closed, host_io, pause,
+                                );
+                            }
+                            None => continue,
+                        },
                         NextAction::Done => {
                             return finish(log, turn_id, trace, requests, state, rounds, closed);
                         }
@@ -3755,7 +3799,26 @@ where
                 } else {
                     None
                 };
+                let mut running_job_polls = BTreeSet::new();
                 for call in &calls {
+                    let wait = registry.lookup_unique(&call.name).ok()
+                        .filter(|tool| roots.accepted(&tool.identity.origin).is_some())
+                        .and_then(|tool| shell_job_polls::ShellJobPolls::job_id(&tool.identity, call))
+                        .and_then(|id| shell_polls.wait_until(&id));
+                    if let Some(until) = wait.filter(|until| *until > Instant::now()) {
+                        host_io.job_poll_waiting();
+                        while let Some(remaining) = until.checked_duration_since(Instant::now()) {
+                            if host_io.cancelled() {
+                                break;
+                            }
+                            std::thread::sleep(remaining.min(Duration::from_millis(100)));
+                        }
+                        // Stop during a wait leaves all already completed calls in the batch.
+                        if host_io.cancelled() {
+                            batch_error = Some(SeamError::Cancelled(StopCause::Cancelled));
+                            break;
+                        }
+                    }
                     // S6: grants are re-read at each decision, so a Revoke
                     // clicked mid-turn stops the very next matching action.
                     let grants = host.authorizer.load_grants(
@@ -3778,6 +3841,8 @@ where
                         roots,
                         catalog_plan.as_ref(),
                         catalog.as_mut(),
+                        &mut shell_polls,
+                        &mut running_job_polls,
                     ) {
                         Ok(record) => record,
                         Err(e) => {
@@ -3825,13 +3890,27 @@ where
                 // an oversized result is cut with a plain marker and the turn
                 // goes on, instead of the next assembly failing "cannot fit".
                 // The log and the host already saw the full results.
+                let raw = results.clone();
                 let results = fit_exchange(history, &profile, &assistant_text, &calls, results);
+                let pause = guard.observe_steps(
+                    &assistant_text,
+                    calls.iter().filter(|call| !running_job_polls.contains(&call.awili_call_id.0)),
+                    &raw,
+                    &results,
+                );
                 history
                     .push_exchange(assistant_text, calls, results)
                     .map_err(|e| SeamError::Context(e.to_string()))?;
                 push_new_blobs(history, &trace, &mut blob_cursor);
                 match last_action {
-                    NextAction::RequestContinuation => continue,
+                    NextAction::RequestContinuation => match pause {
+                        Some(pause) => {
+                            return pause_turn(
+                                log, turn_id, trace, requests, state, rounds, closed, host_io, pause,
+                            );
+                        }
+                        None => continue,
+                    },
                     NextAction::Done => {
                         return finish(log, turn_id, trace, requests, state, rounds, closed);
                     }
@@ -4090,6 +4169,8 @@ fn execute_one<S1: AppendOnlyLog>(
     roots: &RootsAcceptance,
     catalog_plan: Option<&CatalogPlan>,
     mut catalog_turn: Option<&mut CatalogTurn>,
+    shell_polls: &mut shell_job_polls::ShellJobPolls,
+    running_job_polls: &mut BTreeSet<String>,
 ) -> Result<ToolResultRecord, SeamError> {
     // Before ANY side effect (D2-u1 P0-1).
     if host_io.cancelled() {
@@ -4329,6 +4410,8 @@ fn execute_one<S1: AppendOnlyLog>(
             call,
             evidence,
             host_io,
+            shell_polls,
+            running_job_polls,
         ),
     }
 }
@@ -4352,9 +4435,12 @@ fn dispatch_mcp<S: AppendOnlyLog>(
     call: &ToolCall,
     evidence: awili_engine_log::authz::AuthzEvidence,
     host_io: &mut dyn TurnHost,
+    shell_polls: &mut shell_job_polls::ShellJobPolls,
+    running_job_polls: &mut BTreeSet<String>,
 ) -> Result<ToolResultRecord, SeamError> {
-    let origin = evidence.tool_identity().origin.clone();
-    let evidence_name = evidence.tool_identity().name.clone();
+    let tool_identity = evidence.tool_identity().clone();
+    let origin = tool_identity.origin.clone();
+    let evidence_name = tool_identity.name.clone();
     let err_record = |content: String| ToolResultRecord {
         awili_call_id: call.awili_call_id.clone(),
         content,
@@ -4376,6 +4462,7 @@ fn dispatch_mcp<S: AppendOnlyLog>(
         );
         return Ok(err_record(content));
     };
+    let job_id = shell_job_polls::ShellJobPolls::job_id(&tool_identity, call);
     // Durable intent BEFORE dispatch (design r2): the fsync'd intent and
     // dispatch_started precede the command entering the runtime channel,
     // so a crash anywhere past this point replays truthfully.
@@ -4482,7 +4569,23 @@ fn dispatch_mcp<S: AppendOnlyLog>(
                 // reducer. `ok` derives from the result, exactly as the
                 // builtin leg derives it.
                 ExecutionCertainty::Definite => {
-                    log.dispatch_finalized(&ticket, !result.is_error, &result.content)?;
+                    if tool_identity.origin.origin == LOCAL_SHELL_ORIGIN
+                        && matches!(tool_identity.name.as_str(), "run_job" | "job_status")
+                    {
+                        log.dispatch_mcp_finalized(
+                            &ticket,
+                            !result.is_error,
+                            &result.content,
+                            &tool_identity,
+                        )?;
+                    } else {
+                        log.dispatch_finalized(&ticket, !result.is_error, &result.content)?;
+                    }
+                    if let Some(id) = job_id {
+                        if shell_polls.observe(id, &result, Instant::now()) {
+                            running_job_polls.insert(call.awili_call_id.0.clone());
+                        }
+                    }
                 }
                 // Uncertain: NO finalize — replay classifies; no uncertain
                 // intent auto-dispatches again (C1 contract).
@@ -4564,6 +4667,32 @@ fn finish<S: AppendOnlyLog>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn pause_turn<S: AppendOnlyLog>(
+    log: &mut ExecutionLog<S>,
+    turn_id: &str,
+    trace: Vec<AgentEvent>,
+    requests: Vec<String>,
+    state: TurnState,
+    rounds: usize,
+    closed: &mut bool,
+    host_io: &mut dyn TurnHost,
+    pause: TurnPause,
+) -> Result<TurnReport, SeamError> {
+    if host_io.cancelled() {
+        return Err(SeamError::Cancelled(StopCause::Cancelled));
+    }
+    if trace.iter().any(|e| matches!(e, AgentEvent::TurnFailed(_))) {
+        return finish(log, turn_id, trace, requests, state, rounds, closed);
+    }
+    eprintln!("awili-seam: turn paused after {rounds} rounds: {pause:?}");
+    let mut report = close_and_report(
+        log, turn_id, "paused", trace, requests, &state, rounds, closed,
+    )?;
+    report.pause = Some(pause);
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn close_and_report<S: AppendOnlyLog>(
     log: &mut ExecutionLog<S>,
     turn_id: &str,
@@ -4583,6 +4712,7 @@ fn close_and_report<S: AppendOnlyLog>(
         rounds,
         replay: classify(&records),
         requests,
+        pause: None,
     })
 }
 

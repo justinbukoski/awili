@@ -71,6 +71,52 @@ fn finish(
     });
 }
 
+#[gpui::test]
+fn status_request_reports_live_tool_without_changing_queue_or_transcript(
+    cx: &mut gpui::TestAppContext,
+) {
+    let Some(home) = isolated(
+        "work::send_queue_tests::status_request_reports_live_tool_without_changing_queue_or_transcript",
+    ) else {
+        return;
+    };
+    let fake = FakeOps::new(vec![done_turn("complete"), done_turn("follow-up")]);
+    let entity = cx.new(AwiliApp::new);
+    let (ev_rx, handle, epoch) = entity.update(cx, |app, cx| {
+        let wired = wire(app, &home, &fake, cx);
+        app.mode = Mode::Work;
+        app.submit_work_run("first".into(), cx);
+        enter_while_busy(app, "follow-up", cx);
+        app.work.panel.streamed = "Text already arrived.".into();
+        app.work.panel.tool_calls.push(ToolCall {
+            name: "job_status".into(),
+            status: ToolCallStatus::Running,
+            message: None,
+            kind: RowKind::Tool,
+        });
+        let before = states(app, CONV);
+        let stream = app.work.stream_row_idx;
+        let messages = app.views[CONV].convo.messages().len();
+        enter_while_busy(app, " Update me? ", cx);
+        assert_eq!(app.composer.read(cx).text(), "");
+        assert_eq!(states(app, CONV), before);
+        assert_eq!(app.work.stream_row_idx, stream);
+        assert_eq!(app.views[CONV].convo.messages().len(), messages);
+        assert_eq!(app.work.panel.streamed, "Text already arrived.");
+        let status = app.toast.visible().expect("local status is visible");
+        assert!(status.contains("Waiting for job_status."), "{status}");
+        assert!(status.contains("Queued messages 1."), "{status}");
+        wired
+    });
+    finish(&entity, cx, &ev_rx, epoch);
+    finish(&entity, cx, &ev_rx, epoch);
+    entity.update(cx, |app, _| {
+        assert_eq!(user_rows(app, CONV), vec!["first", "follow-up"]);
+        app.work.gateway_cmd_tx = None;
+    });
+    handle.join().unwrap();
+}
+
 /// Enter during a run queues (the box empties, the row says Queued); when the
 /// turn ends the observer sends the messages in order, one turn at a time.
 #[gpui::test]

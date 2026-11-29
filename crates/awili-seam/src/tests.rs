@@ -1969,6 +1969,8 @@ fn live_bind_refusal_before_intent_writes_no_durable_record_and_mints_no_ticket(
         &call,
         evidence,
         &mut silent_host(),
+        &mut crate::shell_job_polls::ShellJobPolls::default(),
+        &mut std::collections::BTreeSet::new(),
     )
     .expect("a bind refusal is a carried result, not a turn error");
     assert!(result.is_error);
@@ -3996,6 +3998,7 @@ fn rc1n_fix2_a_step_that_ended_in_an_error_is_not_said_to_have_run() {
             } => LogRecordV1::DispatchFinalized {
                 intent_id,
                 ok: false,
+                mcp_tool: None,
                 content: "shutdown before dispatch; call never ran.".into(),
             },
             other => other,
@@ -5252,6 +5255,7 @@ impl McpCall for ImmediateCatalogCall {
 #[derive(Clone, Default)]
 struct CatalogDispatchProbe {
     calls: Arc<Mutex<Vec<(String, String, String)>>>,
+    response: Option<&'static str>,
 }
 
 impl McpExecutor for CatalogDispatchProbe {
@@ -5266,7 +5270,7 @@ impl McpExecutor for CatalogDispatchProbe {
         ));
         let result = ToolResultRecord {
             awili_call_id: dispatch.call.awili_call_id.clone(),
-            content: "fixture MCP result".into(),
+            content: self.response.unwrap_or("fixture MCP result").into(),
             is_error: false,
         };
         Ok(Box::new(ImmediateCatalogCall(Some(
@@ -5349,6 +5353,52 @@ fn catalog_test_roots_for(executor: &CatalogDispatchProbe, origin: &str) -> Root
     )
     .unwrap();
     roots
+}
+
+#[test]
+fn authorized_mac_shell_launch_records_recoverable_job_receipt() {
+    let origin = crate::LOCAL_SHELL_ORIGIN;
+    let probe = CatalogDispatchProbe {
+        response: Some(crate::recovery::tests::LAUNCH),
+        ..Default::default()
+    };
+    let roots = catalog_test_roots_for(&probe, origin);
+    let bundle = test_bundle();
+    let turn = "receipt-turn";
+    let mut log = ExecutionLog::open(MemLog::default(), "receipt-session").unwrap();
+    let call = ToolCall {
+        awili_call_id: awili_engine::AwiliCallId("receipt-call".into()),
+        provider_call_id: None,
+        name: "mac-shell.run_job".into(),
+        arguments: r#"{"command":"sleep 25; exit 7"}"#.into(),
+    };
+    let identity = awili_engine::ToolIdentity::new(
+        awili_engine::ToolOrigin::new(origin),
+        "run_job",
+        awili_engine::DescriptorDigest([23; 32]),
+    );
+    let evidence = bundle
+        .0
+        .policy_evidence(&bundle.2.mint(identity), turn, &call, RiskClass::ReadOnly, None)
+        .unwrap();
+    let result = super::dispatch_mcp(
+        &probe,
+        RiskClass::ReadOnly,
+        &roots,
+        Duration::from_secs(1),
+        &mut log,
+        turn,
+        &call,
+        evidence,
+        &mut silent_host(),
+        &mut crate::shell_job_polls::ShellJobPolls::default(),
+        &mut std::collections::BTreeSet::new(),
+    )
+    .unwrap();
+    assert!(!result.is_error);
+    assert_eq!(probe.calls.lock().unwrap()[0].1, "run_job");
+    let (records, _) = log.read_records().unwrap();
+    assert_eq!(crate::recovered_shell_jobs(&records), vec!["j1795920760_5da41e"]);
 }
 
 fn catalog_fixture_tools() -> (awili_tools::ToolDef, awili_tools::ToolDef) {
@@ -6432,4 +6482,170 @@ fn bounded_stream_observes_cancel_between_unterminated_chunks() {
     let cancelled = AtomicBool::new(false);
     let result = super::bounded_stream_body(Reader(&cancelled), true, &mut |_| true, || cancelled.load(Ordering::SeqCst));
     assert!(matches!(result, Err(super::SeamError::Cancelled(super::StopCause::Cancelled))));
+}
+
+// -- RC5: no flat round cap; a runaway pauses, never fails -------------------
+
+/// RC5: one scripted turn over a caller-held history (so a test can look at
+/// what the session kept and run a follow-up turn on it).
+fn rc5_turn(
+    root: &tempfile::TempDir,
+    bodies: Vec<String>,
+    user_msg: &str,
+    turn_id: &str,
+    log: &mut ExecutionLog<MemLog>,
+    history: &mut ContextHistory,
+) -> (Result<TurnReport, SeamError>, usize) {
+    let host = host().lock().unwrap();
+    let mut grants = ExecutionLog::open_grant_store(MemLog::default()).unwrap();
+    let scripted = bodies.len();
+    let mut transport = Script {
+        bodies: bodies.into(),
+    };
+    let mut approver = no_dialog_expected();
+    let result = run_turn(
+        &host,
+        &mut transport,
+        "test-model",
+        root.path().to_str().unwrap(),
+        user_msg,
+        &mut approver,
+        log,
+        &mut grants,
+        &[],
+        &Executors::builtin_only(),
+        &awili_engine_authz::NoInstallAuthority,
+        &RootsAcceptance::default(),
+        awili_seam_window_for_tests(),
+        turn_id,
+        history,
+    );
+    (result, scripted - transport.bodies.len())
+}
+
+/// RC5 (live: 31 varied steps ended "round bound (24) exceeded"): a turn of
+/// 35 distinct tool rounds — well past the old cap of 24 — then its answer
+/// completes, with no pause.
+#[test]
+fn rc5_a_long_varied_turn_completes() {
+    let root = tempfile::tempdir().unwrap();
+    let mut bodies = Vec::new();
+    for i in 0..35 {
+        std::fs::write(root.path().join(format!("f{i}.txt")), format!("body {i}")).unwrap();
+        bodies.push(sse_tool_round(&[(
+            &format!("call_{i}"),
+            "fs.read",
+            &format!(r#"{{"path":"f{i}.txt"}}"#),
+        )]));
+    }
+    bodies.push(sse_text_final("read all 35"));
+    let mut log = ExecutionLog::open(MemLog::default(), "sess-seam").unwrap();
+    let mut history = ContextHistory::new();
+    let (result, sent) = rc5_turn(
+        &root,
+        bodies,
+        "read them",
+        "turn-seam-0",
+        &mut log,
+        &mut history,
+    );
+    let report = result.expect("a long varied turn completes");
+    assert_eq!(report.pause, None);
+    assert_eq!(report.rounds, 36);
+    assert_eq!(report.final_text, "read all 35");
+    assert_eq!(sent, 36);
+    let (records, _) = log.read_records().unwrap();
+    assert!(
+        records.iter().any(
+            |r| matches!(r, LogRecordV1::TurnClosed { outcome, .. } if outcome == "completed")
+        )
+    );
+}
+
+/// RC5: the same call returning the same result four times in a row pauses
+/// the turn — a clean, completed turn (closed "paused", never "failed"), its
+/// four rounds kept in the session history — and a following "continue"
+/// goes on from them.
+#[test]
+fn rc5_a_repeated_step_pauses_cleanly_and_continue_resumes() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.txt"), "same").unwrap();
+    // Six identical rounds scripted; the guard must stop after the fourth.
+    let bodies: Vec<String> = (0..6)
+        .map(|i| sse_tool_round(&[(&format!("call_{i}"), "fs.read", r#"{"path":"a.txt"}"#)]))
+        .collect();
+    let mut log = ExecutionLog::open(MemLog::default(), "sess-seam").unwrap();
+    let mut history = ContextHistory::new();
+    let (result, sent) = rc5_turn(
+        &root,
+        bodies,
+        "read it",
+        "turn-seam-0",
+        &mut log,
+        &mut history,
+    );
+    let report = result.expect("a paused turn is not an error");
+    assert_eq!(report.pause, Some(TurnPause::Repeated { times: 4 }));
+    assert_eq!(report.rounds, 4);
+    assert_eq!(sent, 4, "no request after the guard tripped");
+    let (records, _) = log.read_records().unwrap();
+    let closed: Vec<&str> = records
+        .iter()
+        .filter_map(|r| match r {
+            LogRecordV1::TurnClosed { outcome, .. } => Some(outcome.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(closed, vec!["paused"]);
+    assert_all_clean(&records, 4);
+    // The history keeps the user message and all four exchanges, stamped.
+    let groups = history.groups();
+    assert_eq!(groups.len(), 5, "{groups:?}");
+    assert!(matches!(&groups[0], ContextGroup::User { text, .. } if text == "read it"));
+    for g in &groups[1..] {
+        assert!(matches!(
+            g,
+            ContextGroup::Exchange { calls, results, .. }
+                if calls.len() == 1 && results.len() == 1 && results[0].content == "same"
+        ));
+    }
+    assert_eq!(history.log_turn(), Some("turn-seam-0"));
+    // Recovery reads a paused turn like a completed one: the kept history
+    // holds all four reads (nothing to recover), and a history that was lost
+    // (the app closed first) gets all four back as done steps, so none is
+    // ever run again.
+    assert_eq!(crate::recovered_work_note(&records, &history), None);
+    let lost = crate::recovered_work_note(&records, &ContextHistory::new())
+        .expect("the paused turn's steps are recoverable");
+    assert!(lost.starts_with(crate::RECOVERED_WORK_LABEL), "{lost}");
+    assert_eq!(lost.matches("- fs.read").count(), 4, "{lost}");
+    // The worker's startup recovery over a fresh history does the same.
+    let mut fresh = ContextHistory::new();
+    assert!(crate::recover_completed_work(&records, &mut fresh));
+    assert_eq!(fresh.log_turn(), Some("turn-seam-0"));
+
+    // "continue": the next turn's request carries the kept rounds, and the
+    // turn completes on the model's answer.
+    let (result, sent) = rc5_turn(
+        &root,
+        vec![sse_text_final("it says same")],
+        "continue",
+        "turn-seam-1",
+        &mut log,
+        &mut history,
+    );
+    let report = result.expect("continue completes");
+    assert_eq!(sent, 1);
+    assert_eq!(report.pause, None);
+    assert_eq!(report.final_text, "it says same");
+    let body: serde_json::Value = serde_json::from_str(&report.requests[0]).unwrap();
+    let msgs = body["messages"].as_array().unwrap();
+    let tools = msgs.iter().filter(|m| m["role"] == "tool").count();
+    assert_eq!(tools, 4, "{msgs:#?}");
+    assert_eq!(msgs.last().unwrap()["role"], "user");
+    assert_eq!(msgs.last().unwrap()["content"], "continue");
+    assert!(
+        !body.to_string().contains("Paused"),
+        "the pause notice is never the model's own words"
+    );
 }
