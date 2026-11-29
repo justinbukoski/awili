@@ -601,14 +601,39 @@ impl<S: AppendOnlyLog> ExecutionLog<S> {
         ok: bool,
         content: &str,
     ) -> Result<(), LogError> {
+        self.finalize_with_origin(ticket, ok, content, None)
+    }
+
+    pub fn dispatch_mcp_finalized(
+        &mut self,
+        ticket: &IntentTicket,
+        ok: bool,
+        content: &str,
+        tool: &awili_engine::identity::ToolIdentity,
+    ) -> Result<(), LogError> {
+        self.finalize_with_origin(ticket, ok, content, Some(tool.into()))
+    }
+
+    fn finalize_with_origin(
+        &mut self,
+        ticket: &IntentTicket,
+        ok: bool,
+        content: &str,
+        mcp_tool: Option<crate::schema::McpToolV1>,
+    ) -> Result<(), LogError> {
         self.append_record(
             &LogRecordV1::DispatchFinalized {
                 intent_id: ticket.intent_id.clone(),
                 ok,
+                mcp_tool,
                 content: content.to_string(),
             },
             true,
         )
+    }
+
+    pub fn acknowledge_recovery(&mut self, intent_ids: Vec<String>) -> Result<(), LogError> {
+        self.append_record(&LogRecordV1::RecoveryAcknowledged { intent_ids }, true)
     }
 
     /// Durably records an interactive approval and mints the only values

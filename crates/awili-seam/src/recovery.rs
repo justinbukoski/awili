@@ -16,7 +16,7 @@
 //! `lib.rs`, and the worker's one call at startup; `run_turn`'s keep/drop
 //! decision and the stamp do not depend on it.
 
-use crate::{finalized_calls, step_result_text, ContextGroup, ContextHistory};
+use crate::{ContextGroup, ContextHistory, finalized_calls, step_result_text};
 use awili_engine_log::schema::LogRecordV1;
 
 /// RC1-N-FIX2: the label of recovered steps that ran.
@@ -108,4 +108,205 @@ pub fn recover_completed_work(records: &[LogRecordV1], history: &mut ContextHist
         history.set_log_turn(turn_id);
     }
     added
+}
+
+/// Mac-shell owns the process lifecycle. Recover the IDs from authenticated
+/// dispatch records, and leave their current state to a fresh job_status call.
+pub fn recovered_shell_jobs(records: &[LogRecordV1]) -> Vec<String> {
+    use std::collections::{HashMap, HashSet};
+
+    // Only MCP results stamped by dispatch_mcp can establish an ID. The
+    // model's tool aliases and text can never establish server identity.
+    let mut intents = HashMap::new();
+    let mut pending = Vec::new();
+    let mut no_longer_pending = HashSet::new();
+    for record in records {
+        match record {
+            LogRecordV1::Intent {
+                intent_id,
+                raw_arguments,
+                identity_digest,
+                ..
+            } => {
+                intents.insert(
+                    intent_id.as_str(),
+                    (raw_arguments.as_str(), identity_digest),
+                );
+            }
+            LogRecordV1::DispatchFinalized {
+                intent_id,
+                ok,
+                content,
+                mcp_tool: Some(tool),
+            } if tool.origin == crate::LOCAL_SHELL_ORIGIN => {
+                let Some(&(arguments, digest)) = intents.get(intent_id.as_str()) else {
+                    continue;
+                };
+                if *digest != tool.identity_digest() {
+                    continue;
+                }
+                match tool.name.as_str() {
+                    "run_job" if *ok => {
+                        if let Some(id) = shell_job_id(content) {
+                            pending.push(id);
+                        }
+                    }
+                    "job_status" => {
+                        if let Some(id) = shell_job_id(arguments) {
+                            // mac-shell reports running=false both on exit and when a process
+                            // disappeared before writing its exit file. Neither is a live wait.
+                            // An exact missing-ID response also retires the pending hint.
+                            let no_running_job = if *ok {
+                                shell_job_state(&id, content)
+                                    .is_some_and(|state| state["running"].as_bool() == Some(false))
+                            } else {
+                                *content == format!("[ERROR] unknown job: {id}")
+                                    || *content
+                                        == format!(
+                                            "[ERROR] unsafe or invalid metadata for job: {id}"
+                                        )
+                            };
+                            if no_running_job {
+                                no_longer_pending.insert(id);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut seen = HashSet::new();
+    pending.retain(|id| !no_longer_pending.contains(id) && seen.insert(id.clone()));
+    pending
+}
+
+pub(crate) fn shell_job_id(json: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    let id = value.get("job_id")?.as_str()?;
+    mac_shell_job_id(id).then(|| id.to_string())
+}
+
+pub(crate) fn shell_job_state(id: &str, json: &str) -> Option<serde_json::Value> {
+    let state = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    (state["job_id"].as_str() == Some(id)).then_some(state)
+}
+
+fn mac_shell_job_id(id: &str) -> bool {
+    let Some((timestamp, suffix)) = id.strip_prefix('j').and_then(|rest| rest.split_once('_'))
+    else {
+        return false;
+    };
+    (1..=20).contains(&timestamp.len())
+        && timestamp.bytes().all(|byte| byte.is_ascii_digit())
+        && suffix.len() == 6
+        && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use awili_engine::identity::{DescriptorDigest, ToolIdentity, ToolOrigin};
+
+    fn dispatch(
+        intent: &str,
+        origin: &str,
+        name: &str,
+        arguments: &str,
+        result: &str,
+    ) -> [LogRecordV1; 2] {
+        let tool = ToolIdentity::new(ToolOrigin::new(origin), name, DescriptorDigest([0; 32]));
+        let intent_record = serde_json::from_value(serde_json::json!({
+            "t": "intent",
+            "turn_id": "replay-test",
+            "intent_id": intent,
+            "awili_call_id": intent,
+            "tool": "aliased_name",
+            "raw_arguments": arguments,
+            "argument_validation": {"v": "valid"},
+            "approval_ref": "",
+            "risk_class": "read",
+            "identity_digest": tool.digest_hex()
+        }))
+        .expect("a valid intent fixture");
+        [
+            intent_record,
+            LogRecordV1::DispatchFinalized {
+                intent_id: intent.into(),
+                ok: true,
+                mcp_tool: Some((&tool).into()),
+                content: result.into(),
+            },
+        ]
+    }
+
+    // Captured from mac-shell on 2026-11-28. Only the home directory in the
+    // spool path is redacted. The test job slept briefly and exited with 7.
+    const ID: &str = "j1795920760_5da41e";
+    pub(crate) const LAUNCH: &str = r#"{"job_id":"j1795920760_5da41e","spool_path":"/home/redacted/.mac-shell/jobs/j1795920760_5da41e.log"}"#;
+    pub(crate) const RUNNING: &str = r#"{"exit_code":null,"interactive":false,"job_id":"j1795920760_5da41e","log_bytes":0,"log_capped":false,"running":true,"runtime_s":5.54,"spool_path":"/home/redacted/.mac-shell/jobs/j1795920760_5da41e.log","tail":"","woke":"none"}"#;
+    pub(crate) const EXITED: &str = r#"{"exit_code":7,"interactive":false,"job_id":"j1795920760_5da41e","log_bytes":0,"log_capped":false,"running":false,"runtime_s":51.3,"spool_path":"/home/redacted/.mac-shell/jobs/j1795920760_5da41e.log","tail":"","woke":"none"}"#;
+
+    #[test]
+    fn recovered_jobs_require_origin_bound_receipts_and_definite_exit() {
+        const MAC: &str = crate::LOCAL_SHELL_ORIGIN;
+        const QUERY: &str = r#"{"job_id":"j1795920760_5da41e","tail_lines":1}"#;
+        // Synthetic ID for a different server or a mismatching response.
+        const FOREIGN: &str = r#"{"job_id":"j1795920245_123abc"}"#;
+        let mut records = Vec::from(dispatch("launch", MAC, "run_job", "{}", LAUNCH));
+        records.extend(dispatch("foreign", "mcp:other", "run_job", "{}", FOREIGN));
+        records.extend(dispatch("mismatch", MAC, "job_status", FOREIGN, EXITED));
+        records.extend(dispatch("active", MAC, "job_status", QUERY, RUNNING));
+        assert_eq!(recovered_shell_jobs(&records), vec![ID]);
+
+        // The persisted DTO must survive a journal round-trip.
+        let encoded = serde_json::to_string(&records).unwrap();
+        let records_read: Vec<LogRecordV1> = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(records_read, records);
+        assert_eq!(recovered_shell_jobs(&records_read), vec![ID]);
+
+        let mut wrong_digest = records.clone();
+        if let LogRecordV1::Intent {
+            identity_digest, ..
+        } = &mut wrong_digest[0]
+        {
+            identity_digest.clear();
+        }
+        assert!(recovered_shell_jobs(&wrong_digest).is_empty());
+
+        let mut untagged = records.clone();
+        let old_record = serde_json::json!({
+            "t": "dispatch_finalized", "intent_id": "launch", "ok": true, "content": LAUNCH
+        });
+        untagged[1] = serde_json::from_value(old_record).unwrap();
+        assert!(recovered_shell_jobs(&untagged).is_empty());
+
+        let mut forgotten = records.clone();
+        let mut absent = dispatch(
+            "absent",
+            MAC,
+            "job_status",
+            QUERY,
+            "[ERROR] unknown job: j1795920760_5da41e",
+        );
+        if let LogRecordV1::DispatchFinalized { ok, .. } = &mut absent[1] {
+            *ok = false;
+        }
+        forgotten.extend(absent);
+        assert!(recovered_shell_jobs(&forgotten).is_empty());
+
+        let mut interrupted = records.clone();
+        interrupted.extend(dispatch(
+            "interrupted",
+            MAC,
+            "job_status",
+            QUERY,
+            r#"{"job_id":"j1795920760_5da41e","running":false,"exit_code":null}"#,
+        ));
+        assert!(recovered_shell_jobs(&interrupted).is_empty());
+
+        records.extend(dispatch("ended", MAC, "job_status", QUERY, EXITED));
+        assert!(recovered_shell_jobs(&records).is_empty());
+    }
 }
