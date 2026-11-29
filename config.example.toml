@@ -242,6 +242,18 @@ vad_silence_windows = 30
 # vendor CLIs, dsh and awili-connectors-mcp usually live.
 search_paths = ["/opt/homebrew/bin", "/usr/local/bin", "~/.npm-global/bin", "~/.local/bin"]
 
+# Local feedback capture (pilot). OFF unless BOTH keys below are set. On: for
+# in-app engine turns that start from then on, Awili keeps a small local
+# record of how detached mac-shell jobs were handled (launch, still running,
+# exit code) — never prompts, commands, paths or output — in the folder you
+# name. Nothing is sent anywhere. There is no default folder: Awili does not
+# exclude it from backups itself, so pick one your backups skip if you want
+# that. Read, drain or erase it with the `awili-feedback` command; see
+# docs/feedback-capture.html.
+# [work.feedback_capture]
+# enabled = true
+# store_dir = "/absolute/path/to/a/private/folder"
+
 # Chat is PINNED to one executor (daily-driver P9): there is no Chat model
 # picker. Every Chat turn runs on the same agent spawn path as Work/Code. The
 # grammar matches `[work].default_executor`; the default is Claude · haiku, and

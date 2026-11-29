@@ -1403,6 +1403,55 @@ pub struct WorkConfig {
     /// rc.4 S7: `[work.sandbox]` — the opt-in shell sandbox for agent commands.
     #[serde(default)]
     pub sandbox: SandboxConfig,
+    /// Overnight feedback pilot: `[work.feedback_capture]` — the opt-in local
+    /// feedback capture. Absent = off, and left out of a written config.
+    #[serde(default, skip_serializing_if = "FeedbackCaptureConfig::is_unset")]
+    pub feedback_capture: FeedbackCaptureConfig,
+}
+
+/// `[work.feedback_capture]` (overnight feedback pilot). Default OFF.
+///
+/// On: for in-app engine turns that open from then on, Awili keeps a small
+/// local record of how detached mac-shell jobs were handled (launch, running,
+/// exit code — never prompts, commands, paths or output) in `store_dir`, a
+/// folder the owner names. There is no default folder on purpose: Awili does
+/// not exclude the store from backups itself, so where it lives is the
+/// owner's choice. Both keys are needed; anything less is off.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct FeedbackCaptureConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Absolute folder for the feedback store (`~` is expanded by the caller).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_dir: Option<String>,
+}
+
+impl FeedbackCaptureConfig {
+    fn is_unset(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The folder to capture into — `Some` only when capture is enabled AND
+    /// `store_dir` is an absolute path once a leading `~` is replaced with
+    /// `home`. A relative path, an empty one, or `~` with no home known is
+    /// off, never a guess.
+    pub fn store_dir_if_enabled(&self, home: Option<&Path>) -> Option<PathBuf> {
+        if !self.enabled {
+            return None;
+        }
+        let raw = self.store_dir.as_deref()?.trim();
+        let path = if raw == "~" {
+            home?.to_path_buf()
+        } else if let Some(rest) = raw.strip_prefix("~/") {
+            home?.join(rest)
+        } else {
+            PathBuf::from(raw)
+        };
+        let dotted = path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        (path.is_absolute() && !dotted).then_some(path)
+    }
 }
 
 /// `[work.sandbox]` (rc.4 S7). Default OFF: the owner's 2026-06-24 rule is that
@@ -4065,6 +4114,56 @@ models = ["deepseek-v4-pro"]
 
         // A typo in the section is a plain config error, not a silent default.
         assert!(Config::parse("[work.sandbox]\nenabled = \"yes please\"\n").is_err());
+    }
+
+    /// Overnight feedback pilot: `[work.feedback_capture]` is OFF unless it
+    /// is enabled AND names an absolute folder; an old config is unchanged.
+    #[test]
+    fn feedback_capture_defaults_off_and_needs_both_keys() {
+        let home = Path::new("/Users/someone");
+        let dir = |text: &str| {
+            Config::parse(text)
+                .unwrap()
+                .work
+                .feedback_capture
+                .store_dir_if_enabled(Some(home))
+        };
+        let cfg = Config::parse("").unwrap();
+        assert_eq!(cfg.work.feedback_capture, FeedbackCaptureConfig::default());
+        assert_eq!(
+            cfg.work.feedback_capture.store_dir_if_enabled(Some(home)),
+            None
+        );
+        assert!(
+            !toml::to_string(&cfg).unwrap().contains("feedback_capture"),
+            "an unset section is not written"
+        );
+
+        assert_eq!(dir("[work.feedback_capture]\nenabled = true\n"), None);
+        assert_eq!(
+            dir("[work.feedback_capture]\nstore_dir = \"/Volumes/Private/fb\"\n"),
+            None
+        );
+        assert_eq!(
+            dir("[work.feedback_capture]\nenabled = false\nstore_dir = \"/Volumes/Private/fb\"\n"),
+            None
+        );
+        for off in ["", "  ", "relative/fb", "./fb", "/Volumes/../etc"] {
+            let text = format!("[work.feedback_capture]\nenabled = true\nstore_dir = \"{off}\"\n");
+            assert_eq!(dir(&text), None, "{off:?}");
+        }
+        assert_eq!(
+            dir("[work.feedback_capture]\nenabled = true\nstore_dir = \"/Volumes/Private/fb\"\n"),
+            Some(PathBuf::from("/Volumes/Private/fb"))
+        );
+        let tilde = "[work.feedback_capture]\nenabled = true\nstore_dir = \"~/Private/fb\"\n";
+        assert_eq!(dir(tilde), Some(PathBuf::from("/Users/someone/Private/fb")));
+        let cfg = Config::parse(tilde).unwrap();
+        assert_eq!(cfg.work.feedback_capture.store_dir_if_enabled(None), None);
+        let back = Config::parse(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back.work.feedback_capture, cfg.work.feedback_capture);
+
+        assert!(Config::parse("[work.feedback_capture]\nenabled = \"yes\"\n").is_err());
     }
 
     // ---- [chat] (daily-driver P9) + dsh agent fields -----------------------

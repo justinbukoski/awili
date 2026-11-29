@@ -7180,11 +7180,19 @@ impl AwiliApp {
         }
     }
 
-    /// Whether the active conversation is displaying the Working indicator.
+    /// Whether the active conversation is displaying the Working indicator:
+    /// its run is working (on a tool or on its reply), not waiting for the
+    /// owner's answer to a credential, plan or approval card
+    /// ([`Self::user_input_wait`], the same predicate `/status` reports).
     fn shows_working_indicator(&self) -> bool {
+        let run_conv = self
+            .work
+            .conv_id
+            .as_deref()
+            .unwrap_or_else(|| self.sidebar.active_id());
         self.mode == Mode::Work
             && self.work.running
-            && self.work.panel.approval.is_none()
+            && self.user_input_wait(run_conv).is_none()
             && self.work.panel.error.is_none()
             && self
                 .work
@@ -10415,7 +10423,9 @@ impl AwiliApp {
             row,
             streaming,
             job_owns_row,
-            self.work.panel.approval.is_some(),
+            // A credential, plan or approval card is waiting for the owner:
+            // the same predicate `/status` and the pulse timer use.
+            self.user_input_wait(&conv_id).is_some(),
             errored || self.work.panel.error.is_some(),
         );
         // The bubble body: the markdown plan (an activity pulse while empty).

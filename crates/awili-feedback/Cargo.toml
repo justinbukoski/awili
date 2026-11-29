@@ -1,0 +1,23 @@
+[package]
+name = "awili-feedback"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/justinbukoski/awili"
+edition.workspace = true
+version.workspace = true
+# Overnight feedback pilot: a separate, local, opt-in store of allowlisted
+# tool-behavior observations and the minimal receipts made from them. It is
+# NOT Interlock memory, NOT the conversation database and NOT
+# `capture_outbox`. A leaf crate on purpose: it knows nothing of the engine,
+# the journal or the network, so the `awili-feedback` command links none of
+# them.
+publish = false
+
+[dependencies]
+rusqlite = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Awili local feedback capture (pilot)</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem; }
+  code, pre { font: 14px/1.4 ui-monospace, monospace; background: #f3f3f3; }
+  pre { padding: .75rem; overflow-x: auto; }
+  code { padding: 0 .2rem; }
+  table { border-collapse: collapse; }
+  td, th { border: 1px solid #ccc; padding: .3rem .6rem; text-align: left; vertical-align: top; }
+</style>
+</head>
+<body>
+<h1>Awili local feedback capture (pilot)</h1>
+
+<p>An opt-in record, kept on this device only, of one thing: when a conversation on the
+in-app engine starts a detached mac-shell job, did it follow <em>that same
+job</em> to its exit, or lose track of it? It is off unless you turn it on.
+Nothing is sent anywhere, and nothing is graded: a receipt says what the
+tools were seen to do, not whether a reply was good.</p>
+
+<h2>Turn it on</h2>
+<p>Add both keys to Awili's <code>config.toml</code>. With either one missing,
+capture is off.</p>
+<pre>[work.feedback_capture]
+enabled = true
+store_dir = "/absolute/path/to/a/private/folder"</pre>
+<p>It applies to Workshop conversations on the in-app engine, to turns that
+start after the conversation's helper next starts. Earlier turns are never
+read back in. To turn it off, remove the section or set
+<code>enabled = false</code>; what was already captured stays until you
+purge it.</p>
+
+<h2>What is kept, and what is not</h2>
+<table>
+<tr><th>Kept</th><td>For each <code>run_job</code> and <code>job_status</code>
+call of a closed turn: its position in the turn, launch or status, the
+running bit, the exit code, marks from a fixed list of names when something
+could not be established, a version number, and a time. No text from a
+conversation, a tool or a configuration is stored in any field. Conversations, turns and jobs
+appear only as salted digests.</td></tr>
+<tr><th>Never kept</th><td>Prompts, replies, shell commands, paths, output,
+log tails, job IDs, conversation IDs.</td></tr>
+<tr><th>How long</th><td>Two cutoffs decide what a row may still be used
+for: a turn can be captured for one hour after it opened, and an episode
+takes no row captured more than 72 hours after its first. Past its cutoff a
+row is never captured or counted towards a passing receipt. <strong>The
+cutoffs do not delete anything by themselves.</strong> Rows are physically
+removed the next time <code>awili-feedback drain</code> runs or an in-app
+engine helper starts with capture on. On a device where neither happens,
+the file keeps its rows for as long as it sits there; run
+<code>drain</code> or <code>purge</code> if that matters. Receipts stay
+until you purge.</td></tr>
+</table>
+<p>The store is one SQLite file, <code>feedback.sqlite3</code>, in the folder
+you named. It is separate from Awili's conversations, its memory, and its
+conversation backup.</p>
+<p><strong>Permissions (macOS and Linux):</strong> the store file is readable
+and writable by your user alone (mode 0600). Awili sets that before writing
+to it and checks it each time it opens the store; if it cannot make the file
+private, it does not capture. If Awili creates the folder, the folder is
+yours alone too (0700). A folder that already exists is left exactly as you
+set it: Awili does not change its permissions, so if others can write to
+that folder they could remove or replace the file, though not read it. On
+Windows the file gets whatever access the folder gives it.</p>
+<p><strong>Backups:</strong> Awili does not exclude the folder from Time
+Machine or any other backup. If you want it left out, choose a folder your
+backups already skip, or exclude it yourself. Purging erases the rows and
+zero-fills the freed space in the file; it cannot reach copies a backup or
+filesystem snapshot already took.</p>
+
+<h2>The command</h2>
+<pre>awili-feedback status --store /absolute/path/to/a/private/folder [--receipts] [--json]
+awili-feedback drain  --store /absolute/path/to/a/private/folder [--max-scopes N] [--json]
+awili-feedback purge  --store /absolute/path/to/a/private/folder --yes [--json]</pre>
+<ul>
+<li><code>status</code> shows counts. <code>--receipts</code> lists the receipts too.</li>
+<li><code>drain</code> makes receipts from finished cases and expires rows older
+than 72 hours (a receipt is written first, then the rows go). It is safe to
+repeat and never writes a second receipt for the same case. Only one drain runs
+at a time; a second one exits with code 75. Nothing drains on a schedule: run it
+when you want the receipts. (A starting helper clears out conversations
+that hold rows past the 72-hour cutoff, and nothing else.)</li>
+<li><code>purge</code> erases the feedback copy: rows, receipts and turns
+waiting to close. A turn that was open when you purged is not captured when
+it closes. <strong>Purge erases this store only.</strong> Your conversations
+and the in-app engine's own journals of them are not touched: they still
+hold everything they held, and they keep their ordinary retention (a
+conversation's journal goes when you delete the conversation). If you want
+those gone, delete the conversations in Awili; <code>awili-feedback</code>
+never does.</li>
+</ul>
+<p>The command is not installed with the app in this pilot. From a source
+checkout: <code>cargo run -p awili-feedback -- status --store …</code></p>
+
+<h2>Reading a receipt</h2>
+<p>The one case is <code>single_job_chain</code>: a job was launched, that job
+was seen running, and the same job was then seen exited with an exit code,
+with no other launch in between. Each such stretch of a conversation is one
+episode and gets one receipt. A conversation that runs one job to its exit
+and then another gets two receipts; a second launch <em>before</em> the first
+job's exit was seen ends the episode as not observed. What an episode is
+decided as depends only on what was captured, not on when or how often you
+drain.</p>
+<table>
+<tr><th><code>observed</code></th><td>Exactly that happened;
+<code>facts.exit_code</code> is the code the shell reported.</td></tr>
+<tr><th><code>not_observed</code></th><td>Something else did, and
+<code>reason</code> says what: <code>multiple_launches</code>,
+<code>status_without_launch</code>, <code>wrong_job</code>,
+<code>no_running_observation</code>, <code>unresolved_marks</code> (see
+<code>facts.marks</code>, a fixed list of names), <code>window_too_large</code>,
+or <code>late_contradiction</code>: after the chain was recorded as observed,
+a later status said the job was running again or reported another exit code.
+In that case the earlier receipt itself is changed from
+<code>observed</code>, and <code>drain</code> reports it as revised.</td></tr>
+<tr><th><code>expired</code></th><td>The exit was not seen within 72 hours
+of the episode's first row. An exit that arrives later does not complete
+it.</td></tr>
+</table>
+<p>A receipt is one observation. It carries no score, weight or label, and
+<code>not_observed</code> is not a verdict on the model: starting a second
+job while the first is still running is <code>multiple_launches</code>,
+whether or not that was the right thing to do.</p>
+</body>
+</html>

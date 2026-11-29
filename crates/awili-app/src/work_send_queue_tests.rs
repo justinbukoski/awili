@@ -1014,3 +1014,128 @@ fn attachment_read_failure_keeps_busy_draft_and_tray(cx: &mut gpui::TestAppConte
         );
     });
 }
+
+/// One "waiting for you" predicate (`user_input_wait`) decides the Working
+/// pulse and the `/status` line together: a credential, a plan or an approval
+/// card stops the pulse and is what the status says; an ordinary wait for a
+/// tool or for the reply keeps the pulse going; another conversation's card
+/// does not stop this one's.
+#[gpui::test]
+fn working_pulse_and_status_agree_on_waiting_for_the_owner(cx: &mut gpui::TestAppContext) {
+    let Some(home) =
+        isolated("work::send_queue_tests::working_pulse_and_status_agree_on_waiting_for_the_owner")
+    else {
+        return;
+    };
+    let fake = FakeOps::new(vec![done_turn("a1")]);
+    let entity = cx.new(AwiliApp::new);
+    let key = crate::ask_mode::AskKey::Work(CONV.into());
+    let other = crate::ask_mode::AskKey::Work("another-conversation".into());
+    let (ev_rx, handle, epoch) = entity.update(cx, |app, cx| {
+        let wired = wire(app, &home, &fake, cx);
+        app.mode = Mode::Work;
+        app.submit_work_run("first".into(), cx);
+        let status = |app: &mut AwiliApp, cx: &mut Context<AwiliApp>| {
+            enter_while_busy(app, " Update me? ", cx);
+            app.toast
+                .visible()
+                .expect("local status is visible")
+                .to_string()
+        };
+
+        // An ordinary wait for the reply: working, pulse on.
+        assert!(app.user_input_wait(CONV).is_none());
+        assert!(
+            app.shows_working_indicator(),
+            "pulse while the reply is awaited"
+        );
+        assert!(status(app, cx).contains("Working."));
+
+        // An ordinary wait for a tool: still working, pulse on.
+        app.work.panel.tool_calls.push(ToolCall {
+            name: "job_status".into(),
+            status: ToolCallStatus::Running,
+            message: None,
+            kind: RowKind::Tool,
+        });
+        assert!(app.shows_working_indicator(), "pulse while a tool runs");
+        assert!(status(app, cx).contains("Waiting for job_status."));
+
+        // A credential card: waiting for the owner, pulse off.
+        app.work.panel.credential = Some(CredentialPrompt {
+            request_id: "fixture".into(),
+            kind: CredentialKind::Secret,
+            env_var: "FIXTURE_VALUE".into(),
+            prompt: "A dummy fixture value only.".into(),
+        });
+        assert_eq!(app.user_input_wait(CONV), Some("Waiting for credentials."));
+        assert!(
+            !app.shows_working_indicator(),
+            "no pulse over a credential card"
+        );
+        assert!(status(app, cx).contains("Waiting for credentials."));
+        assert!(
+            app.user_input_wait("another-conversation").is_none(),
+            "the card belongs to the conversation the run is in"
+        );
+        app.work.panel.credential = None;
+        assert!(app.shows_working_indicator(), "pulse again once answered");
+
+        // An approval card.
+        app.work.panel.approval = Some(ApprovalCard {
+            approval_id: "fixture".into(),
+            kind: "fixture".into(),
+            prompt: "Allow the fixture step?".into(),
+            risk: awili_gateway::events::ApprovalRisk::Privileged,
+            delivery: Default::default(),
+        });
+        assert!(
+            !app.shows_working_indicator(),
+            "no pulse over an approval card"
+        );
+        assert!(status(app, cx).contains("Waiting for your answer on the approval."));
+        app.work.panel.approval = None;
+        assert!(app.shows_working_indicator());
+
+        // Another conversation's plan does not stop this one's pulse.
+        app.work
+            .plan_gates
+            .arm(other.clone(), awili_code::CodeEngine::Claude, None);
+        let plan = format!("the plan\n{}", awili_code::PLAN_READY_MARKER);
+        assert!(app.work.plan_gates.settle(&other, &plan, true).1);
+        assert!(app.shows_working_indicator(), "conversation-scoped");
+        assert!(status(app, cx).contains("Waiting for job_status."));
+
+        // This conversation's plan card does.
+        app.work
+            .plan_gates
+            .arm(key.clone(), awili_code::CodeEngine::Claude, None);
+        assert!(app.work.plan_gates.settle(&key, &plan, true).1);
+        assert_eq!(
+            app.user_input_wait(CONV),
+            Some("Waiting for your answer on the plan.")
+        );
+        assert!(!app.shows_working_indicator(), "no pulse over a plan card");
+        assert!(status(app, cx).contains("Waiting for your answer on the plan."));
+        app.work.plan_gates.deny(&key);
+        app.work.plan_gates.deny(&other);
+        assert!(app.shows_working_indicator());
+
+        // An error still stops it, as before.
+        app.work.panel.error = Some("fixture error".into());
+        assert!(!app.shows_working_indicator());
+        app.work.panel.error = None;
+        app.work.panel.tool_calls.clear();
+        wired
+    });
+    finish(&entity, cx, &ev_rx, epoch);
+    entity.update(cx, |app, _| {
+        assert!(!app.work.running);
+        assert!(
+            !app.shows_working_indicator(),
+            "no pulse once the turn is over"
+        );
+        app.work.gateway_cmd_tx = None;
+    });
+    handle.join().unwrap();
+}

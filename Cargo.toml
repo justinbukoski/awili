@@ -33,6 +33,8 @@ members = [
     "crates/awili-selftest",
     "crates/awili-skills",
     "crates/awili-connectors",
+    # Overnight feedback pilot: the separate opt-in local store + its CLI.
+    "crates/awili-feedback",
 ]
 
 [workspace.package]
