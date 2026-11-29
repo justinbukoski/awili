@@ -3307,6 +3307,7 @@ fn rc1o_other_tools_that_may_change_files_are_reported() {
         approval_mode: Default::default(),
         any_folder: false,
         channel_split: Default::default(),
+        feedback: None,
         hooks: HostHooks::default(),
     };
     let calls = [
@@ -3412,6 +3413,7 @@ fn rc1o_fix6_a_dispatched_call_without_a_result_is_reported_at_turn_end() {
         approval_mode: Default::default(),
         any_folder: false,
         channel_split: Default::default(),
+        feedback: None,
         hooks: HostHooks::default(),
     };
     for (id, name) in [("c1", "run_command"), ("c2", "fs.write")] {
@@ -4353,6 +4355,7 @@ fn rc2r3_a_work_turn_takes_relative_paths_in_its_folder() {
         approval_mode: Default::default(),
         any_folder,
         channel_split: Default::default(),
+        feedback: None,
         hooks: HostHooks::default(),
     };
     assert!(host(false).relative_paths_mean_the_folder(), "a Work turn");

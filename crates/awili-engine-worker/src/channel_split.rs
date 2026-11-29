@@ -211,6 +211,7 @@ mod tests {
             approval_mode: Default::default(),
             any_folder: false,
             channel_split: Default::default(),
+            feedback: None,
             hooks: crate::HostHooks::default(),
         };
         for piece in [

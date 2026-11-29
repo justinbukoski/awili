@@ -28,6 +28,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 mod channel_split;
+mod feedback_capture;
 pub mod floor_owner;
 pub mod mcp_catalog;
 pub mod mcp_coordinator;
@@ -47,6 +48,8 @@ use awili_seam::{
 use awili_work::approval_mode::{ApprovalMode, SharedApprovalMode};
 use awili_work::run_events::{ApprovalRisk, RunStatus};
 use awili_work::{EngineWorker, WorkCmd, WorkEvent, WorkerContext};
+
+pub use feedback_capture::FeedbackCapture;
 
 /// The only dialect u1 speaks. Explicit so u2b's hosted dialects are a
 /// visible addition rather than a silent assumption (Codex P0-5).
@@ -314,6 +317,9 @@ pub struct AwiliEngineWorker {
     /// the file tools reach any folder by a full path (reads pass, changes
     /// still ask). `false` (the default): the session's folder bounds them.
     any_folder: bool,
+    /// Overnight feedback pilot: the owner's opt-in to the local feedback
+    /// capture. `None` (the default) = off: no store is opened or created.
+    feedback: Option<FeedbackCapture>,
     /// Test-only instrumentation (design r2, Codex verdict 2026-08-14).
     /// The field itself does not exist outside `cfg(test)` builds, so a
     /// normal worker can carry no hook by construction.
@@ -479,6 +485,7 @@ impl AwiliEngineWorker {
             approval_mode: SharedApprovalMode::default(),
             history_slot: None,
             any_folder: false,
+            feedback: None,
             #[cfg(test)]
             hooks: HostHooks::default(),
             #[cfg(test)]
@@ -514,6 +521,14 @@ impl AwiliEngineWorker {
     /// council member, which has no folder of its own to work in).
     pub fn with_any_folder(mut self, any_folder: bool) -> Self {
         self.any_folder = any_folder;
+        self
+    }
+
+    /// Overnight feedback pilot: switch the local feedback capture on for
+    /// this worker (off without this call). Only turns this worker opens
+    /// from now on are captured; nothing it does can change a turn.
+    pub fn with_feedback_capture(mut self, capture: FeedbackCapture) -> Self {
+        self.feedback = Some(capture);
         self
     }
 
@@ -703,6 +718,9 @@ struct ChannelHost<'a> {
     any_folder: bool,
     /// RC2-R4: Gemma's thinking spans are moved out of the reply text.
     channel_split: channel_split::ChannelSplit,
+    /// Overnight feedback pilot: the worker's capture, when the owner opted
+    /// in (told when this turn's open is durably committed).
+    feedback: Option<&'a mut feedback_capture::Capturer>,
     /// Test-only instrumentation (design r2); always default in normal
     /// workers.
     #[cfg(test)]
@@ -773,6 +791,14 @@ impl ChannelHost<'_> {
 }
 
 impl TurnHost for ChannelHost<'_> {
+    /// Overnight feedback pilot: eligibility is written only here — after
+    /// the seam durably committed this turn's `turn_opened`.
+    fn turn_opened(&mut self, turn_id: &str) {
+        if let Some(feedback) = self.feedback.as_deref_mut() {
+            feedback.turn_open_committed(turn_id);
+        }
+    }
+
     /// U4 (D7): a non-floor Ask is auto-approved when the conversation is
     /// in Auto. The cell is read HERE, at each gate, so a switch applies at
     /// the next gate — flipping to Ask mid-turn takes effect immediately,
@@ -1525,6 +1551,8 @@ impl EngineWorker for AwiliEngineWorker {
         let approval_mode = this.approval_mode;
         let any_folder = this.any_folder;
         let history_slot = this.history_slot;
+        // Overnight feedback pilot: `None` unless the owner opted in.
+        let mut feedback = this.feedback.map(feedback_capture::Capturer::new);
         // Test-only instrumentation (design r2): cloned into each turn's
         // host; nothing in a normal worker.
         #[cfg(test)]
@@ -1710,6 +1738,12 @@ impl EngineWorker for AwiliEngineWorker {
             .is_err()
         {
             return;
+        }
+
+        // Overnight feedback pilot: turns an earlier worker closed but did
+        // not get to capture (it stopped in between) are captured now.
+        if let Some(feedback) = &mut feedback {
+            feedback.worker_started(&startup_records);
         }
 
         // RC1-J / RC1-J1-FIX2: the conversation's exact model history when the
@@ -1989,6 +2023,7 @@ impl EngineWorker for AwiliEngineWorker {
                         approval_mode: approval_mode.clone(),
                         any_folder,
                         channel_split: channel_split::ChannelSplit::for_model(&cfg.model),
+                        feedback: None,
                         #[cfg(test)]
                         hooks: hooks.clone(),
                     };
@@ -2142,6 +2177,14 @@ impl EngineWorker for AwiliEngineWorker {
                         }
                     }
                     history.set_preamble(system);
+                    // Overnight feedback pilot: an earlier turn's missed
+                    // capture is retried here. THIS turn becomes eligible
+                    // only in `ChannelHost::turn_opened`, once the seam has
+                    // durably committed its open.
+                    if let Some(feedback) = &mut feedback {
+                        feedback.before_turn(|| log.read_records().ok().map(|(r, _)| r));
+                    }
+                    host_io.feedback = feedback.as_mut();
                     let result = run_turn(
                         &authority,
                         transport.as_mut(),
@@ -2159,6 +2202,11 @@ impl EngineWorker for AwiliEngineWorker {
                         &turn_id,
                         &mut history,
                     );
+                    // Overnight feedback pilot: a committed close is observed
+                    // from the log; `result` is not looked at or changed.
+                    if let Some(feedback) = host_io.feedback.take() {
+                        feedback.turn_ended(&turn_id, || log.read_records().ok().map(|(r, _)| r));
+                    }
                     if !recovered_jobs.is_empty() {
                         if let Ok((records, _)) = log.read_records() {
                             let unresolved = awili_seam::recovered_shell_jobs(&records);
@@ -2342,3 +2390,8 @@ include!("mcp_coordinator_test.rs");
 // the production `McpExecutor` adapter.
 #[cfg(test)]
 include!("executor_seam_test.rs");
+
+// Overnight feedback pilot: the capture boundary's acceptance tests (they
+// reuse the scripted runtime of the file above).
+#[cfg(test)]
+include!("feedback_capture_test.rs");

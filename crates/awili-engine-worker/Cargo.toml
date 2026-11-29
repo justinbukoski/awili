@@ -16,6 +16,9 @@ awili-engine = { path = "../awili-engine" }
 awili-engine-log = { path = "../awili-engine-log" }
 awili-engine-authz = { path = "../awili-engine-authz" }
 awili-tools = { path = "../awili-tools" }
+# Overnight feedback pilot: the separate opt-in local feedback store. Reached
+# only when a worker is built with `with_feedback_capture`.
+awili-feedback = { path = "../awili-feedback" }
 serde_json = { workspace = true }
 async-channel = { workspace = true }
 # RC1-I3-FIX3: Unicode general categories for the approval card's path
@@ -24,6 +27,9 @@ unicode-properties = { version = "0.1.4", default-features = false, features = [
 
 [dev-dependencies]
 tempfile = "3"
+# Feedback pilot tests: a second connection that holds the store's write lock,
+# to prove capture order survives real SQLite contention. Dev-only.
+rusqlite = { workspace = true }
 # Unit 5 owner tests: the shared test-authority fixture (the established
 # dev-only feature edge; never the production graph).
 awili-engine-log = { path = "../awili-engine-log", features = ["test-authority"] }

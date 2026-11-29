@@ -118,10 +118,8 @@ impl AwiliApp {
         use crate::work::{RowKind, ToolCallStatus};
 
         let panel = &self.work.panel;
-        let phase = if panel.credential.is_some() {
-            "Waiting for credentials.".to_string()
-        } else if let Some(hold) = self.send_queue_hold(conv) {
-            hold.to_string()
+        let phase = if let Some(wait) = self.user_input_wait(conv) {
+            wait.to_string()
         } else if let Some(tool) = panel.tool_calls.iter().rev().find(|call| {
             call.kind == RowKind::Tool && call.status == ToolCallStatus::Running
         }) {
@@ -199,6 +197,24 @@ impl AwiliApp {
             return Some("Waiting for your answer on the approval.");
         }
         None
+    }
+
+    /// Why the run in `conv` is waiting on the owner — a credential, a plan
+    /// or an approval card to answer — or `None` while it is working (on a
+    /// tool or on its reply). THE one predicate for "waiting for you": the
+    /// `/status` line, the Working pulse's timer and the streaming row's
+    /// pulse all ask this, so they cannot disagree.
+    pub(crate) fn user_input_wait(&self, conv: &str) -> Option<&'static str> {
+        // The run panel belongs to the conversation the run is in.
+        let panel_is_convs = self.work.conv_id.as_deref().is_none_or(|id| id == conv);
+        if panel_is_convs && self.work.panel.credential.is_some() {
+            return Some("Waiting for credentials.");
+        }
+        if let Some(hold) = self.send_queue_hold(conv) {
+            return Some(hold);
+        }
+        (panel_is_convs && self.work.panel.approval.is_some())
+            .then_some("Waiting for your answer on the approval.")
     }
 
     /// Observed on every app notify: when the turn we were watching has ended

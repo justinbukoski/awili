@@ -4584,7 +4584,13 @@ impl AwiliApp {
                     ) {
                         Ok(w) => {
                             self.work.inapp_history_slot = Some((conv_id.clone(), slot.clone()));
-                            Box::new(w.with_history_slot(slot))
+                            let w = w.with_history_slot(slot);
+                            // Overnight feedback pilot: off unless the owner
+                            // set `[work.feedback_capture]`.
+                            Box::new(match feedback_capture_for(&conv_id) {
+                                Some(capture) => w.with_feedback_capture(capture),
+                                None => w,
+                            })
                         }
                         Err(msg) => {
                             // RC2-R619: a warm-up that cannot start is no run;
@@ -16452,6 +16458,50 @@ fn engine_precondition(
 /// `<data_dir>/Awili/engine`, alongside `awili.db` and the feed cache.
 pub(crate) fn engine_data_root() -> Option<PathBuf> {
     dirs::data_dir().map(|d| d.join(awili_config::APP_DIR_NAME).join("engine"))
+}
+
+/// Overnight feedback pilot: the owner's `[work.feedback_capture]` opt-in for
+/// conversation `conv_id` — `None` (capture off) unless the current config
+/// enables it and names an absolute folder. A config that cannot be read is
+/// off too: capture never stands in the way of a worker.
+fn feedback_capture_for(conv_id: &str) -> Option<awili_engine_worker::FeedbackCapture> {
+    let config = awili_config::Config::load().ok()?;
+    feedback_capture_from(&config, conv_id, dirs::home_dir().as_deref())
+}
+
+/// The injectable core of [`feedback_capture_for`].
+fn feedback_capture_from(
+    config: &awili_config::Config,
+    conv_id: &str,
+    home: Option<&Path>,
+) -> Option<awili_engine_worker::FeedbackCapture> {
+    let store_dir = config.work.feedback_capture.store_dir_if_enabled(home)?;
+    Some(awili_engine_worker::FeedbackCapture::new(
+        store_dir, conv_id,
+    ))
+}
+
+#[cfg(test)]
+mod feedback_capture_wiring_tests {
+    /// A worker gets the capture only from an explicit, complete opt-in.
+    #[test]
+    fn capture_is_built_only_from_an_explicit_opt_in() {
+        let build = |text: &str| {
+            let config = awili_config::Config::parse(text).unwrap();
+            super::feedback_capture_from(&config, "conv-1", None).is_some()
+        };
+        assert!(!build(""));
+        assert!(!build("[work.feedback_capture]\nenabled = true\n"));
+        assert!(!build(
+            "[work.feedback_capture]\nstore_dir = \"/Volumes/Private/fb\"\n"
+        ));
+        assert!(!build(
+            "[work.feedback_capture]\nenabled = true\nstore_dir = \"~/fb\"\n"
+        ));
+        assert!(build(
+            "[work.feedback_capture]\nenabled = true\nstore_dir = \"/Volumes/Private/fb\"\n"
+        ));
+    }
 }
 
 /// The in-app engine's execution log for conversation `conv_id` under the

@@ -55,6 +55,8 @@ pub mod any_folder;
 /// facade surface the worker's coordinator implements, and the
 /// host-controlled accepted-roots record the MCP leg reads its epoch from.
 pub mod executor;
+/// Allowlisted mac-shell job facts of a closed turn (opt-in feedback capture).
+pub mod job_facts;
 mod recovery;
 mod runaway;
 mod shell_job_polls;
@@ -705,6 +707,10 @@ pub trait TurnHost {
     fn cancelled(&self) -> bool {
         false
     }
+    /// The turn's `turn_opened` record is durably in the log. Called once,
+    /// immediately after that append succeeded and before anything else of
+    /// the turn happens; never called for a turn whose open did not commit.
+    fn turn_opened(&mut self, _turn_id: &str) {}
     /// Auto mode (U4): may this non-floor Ask be approved without a
     /// dialog? Default: never. (The blanket closure impl is unchanged, so
     /// closures never auto-approve.)
@@ -3330,6 +3336,7 @@ where
     // `extra_tools_are_advertised_to_the_model_not_just_registered`). The
     // no-silent-fallback guarantee lives where the fallback would occur.
     log.turn_opened(turn_id, "chat-completions", model)?;
+    host_io.turn_opened(turn_id);
     let mut state = TurnState::new("chat-completions", model, turn_id);
     *user_group = Some(history.push_user(user_msg));
     let mut trace: Vec<AgentEvent> = Vec::new();
