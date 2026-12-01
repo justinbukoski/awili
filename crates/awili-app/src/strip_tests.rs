@@ -900,6 +900,129 @@ fn a_cached_reading_serves_the_transport_until_it_ages_out() {
     assert_eq!(seen.lock().unwrap().len(), 1, "the cache read nothing");
 }
 
+// ---- llama-swap ttl, 2026-11-30 ------------------------------------------------------
+
+/// A llama-swap host: plain-text `/health`, every configured model on
+/// `/v1/models`, a 404 on Lemonade's `/api/v1/health`, and `running`.
+fn llama_swap(running: &[(&str, &str)]) -> (String, Seen) {
+    let list: Vec<serde_json::Value> = running
+        .iter()
+        .map(|(m, st)| {
+            serde_json::json!({"model": m, "state": st, "proxy": "http://127.0.0.1:18731", "ttl": 600})
+        })
+        .collect();
+    serve(
+        vec![
+            ("/health", 200, "OK".to_string()),
+            (
+                "/v1/models",
+                200,
+                r#"{"data":[{"id":"qwen3.8-27b"}]}"#.to_string(),
+            ),
+            (
+                "/running",
+                200,
+                serde_json::json!({ "running": list }).to_string(),
+            ),
+        ],
+        false,
+    )
+}
+
+#[test]
+fn running_bodies_list_only_ready_models() {
+    let r = parse_running(
+        r#"{"running":[{"model":"a","state":"ready"},{"model":"b","state":"starting"},
+            {"model":"c","state":"stopping"},{"state":"ready"},"d"]}"#,
+    )
+    .unwrap();
+    assert_eq!(r.names, vec!["a".to_string()]);
+    assert!(parse_running(r#"{"running":[]}"#).unwrap().names.is_empty());
+    assert_eq!(parse_running(r#"{"ok":true}"#), None);
+    assert_eq!(parse_running(r#"{"running":"a"}"#), None);
+    assert_eq!(parse_running("OK"), None);
+}
+
+#[test]
+fn a_llama_swap_host_with_the_model_ready_may_be_warmed() {
+    let (url, seen) = llama_swap(&[("qwen3.8-27b", "ready")]);
+    let r = read_engine(&url, None, Duration::from_secs(2));
+    assert_eq!(r.reach, Reach::Up);
+    assert!(!r.lemonade, "llama-swap is not Lemonade to the strip");
+    assert!(warm_allowed(&url, "qwen3.8-27b"));
+    // A model llama-swap has not loaded: never (the warm-up would load it).
+    assert!(!warm_allowed(&url, "other-model"));
+    // Normal turns are not gated: the send guard still sees "not Lemonade".
+    assert_eq!(
+        check_residency(&url, "other-model", None, Duration::from_secs(2)),
+        Residency::NotLemonade
+    );
+    for line in seen.lock().unwrap().iter() {
+        assert!(line.starts_with("GET "), "read-only: {line}");
+        assert!(
+            !line.contains("/load") && !line.contains("chat"),
+            "never a load or a chat: {line}"
+        );
+    }
+    assert!(seen
+        .lock()
+        .unwrap()
+        .contains(&"GET /running HTTP/1.1".to_string()));
+}
+
+#[test]
+fn a_llama_swap_host_with_the_model_absent_or_starting_is_not_warmed() {
+    // Unloaded on its ttl: nothing running.
+    let (url, _) = llama_swap(&[]);
+    let _ = read_engine(&url, None, Duration::from_secs(2));
+    assert!(!warm_allowed(&url, "qwen3.8-27b"));
+    // A later health read by the send guard (a 404: "another kind of
+    // server") does not reopen warm-ups to a known llama-swap host.
+    let _ = check_residency(&url, "qwen3.8-27b", None, Duration::from_secs(2));
+    assert!(!warm_allowed(&url, "qwen3.8-27b"));
+    // Still loading: not ready, not warmed.
+    let (url2, _) = llama_swap(&[("qwen3.8-27b", "starting")]);
+    let _ = read_engine(&url2, None, Duration::from_secs(2));
+    assert!(!warm_allowed(&url2, "qwen3.8-27b"));
+}
+
+#[test]
+fn a_stale_llama_swap_reading_is_no_warm_up() {
+    let (url, _) = llama_swap(&[("qwen3.8-27b", "ready")]);
+    let _ = read_engine(&url, None, Duration::from_secs(2));
+    assert!(warm_allowed(&url, "qwen3.8-27b"));
+    age_swap_fact_for_test(&url, FACT_FRESH + Duration::from_secs(1));
+    assert!(!warm_allowed(&url, "qwen3.8-27b"));
+    // Even with a fresh "another kind of server" health fact beside it.
+    let _ = check_residency(&url, "qwen3.8-27b", None, Duration::from_secs(2));
+    assert!(!warm_allowed(&url, "qwen3.8-27b"));
+}
+
+#[test]
+fn a_plain_server_that_is_neither_lemonade_nor_llama_swap_still_warms() {
+    // mlx_lm / oMLX / vLLM style: 404 on /api/v1/health and on /running.
+    let (url, seen) = serve(
+        vec![("/v1/models", 200, r#"{"data":[]}"#.to_string())],
+        false,
+    );
+    let r = read_engine(&url, None, Duration::from_secs(2));
+    assert_eq!(r.reach, Reach::Up);
+    assert!(warm_allowed(&url, "any"));
+    // A 2xx `/running` in another shape is not llama-swap either.
+    let (url2, _) = serve(
+        vec![
+            ("/v1/models", 200, r#"{"data":[]}"#.to_string()),
+            ("/running", 200, r#"{"ok":true}"#.to_string()),
+        ],
+        false,
+    );
+    let _ = read_engine(&url2, None, Duration::from_secs(2));
+    assert!(warm_allowed(&url2, "any"));
+    for line in seen.lock().unwrap().iter() {
+        assert!(line.starts_with("GET "), "read-only: {line}");
+    }
+}
+
 // ---- review round 3 --------------------------------------------------------------------
 
 #[test]

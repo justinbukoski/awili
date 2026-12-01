@@ -1,7 +1,8 @@
 //! The composer status strip, the pure half (docs/v2/strip, DeepSeek's
 //! design): what one row under the composer says, and the detail popover
 //! behind it, from plain facts. No GPUI, no clock of its own (instants come
-//! in), no IO except the two blocking Lemonade reads at the bottom.
+//! in), no IO except the blocking Lemonade (and llama-swap) reads at the
+//! bottom.
 //!
 //! One line, three facts at most. Left is state, right is budget:
 //!
@@ -494,6 +495,28 @@ pub(crate) fn stats_url(base_url: &str) -> String {
     format!("{}/api/v1/system-stats", root_url(base_url))
 }
 
+/// `<root>/running`: llama-swap's list of the models it has started.
+pub(crate) fn running_url(base_url: &str) -> String {
+    format!("{}/running", root_url(base_url))
+}
+
+/// llama-swap ttl, 2026-11-30: parse a llama-swap `GET /running` body,
+/// `{"running":[{"model":"<id>","state":"ready",...}]}`, into the models
+/// that are loaded and READY (a "starting" or "stopping" model is not).
+/// `None`: not llama-swap's shape (no `running` list).
+pub(crate) fn parse_running(body: &str) -> Option<Resident> {
+    let v = serde_json::from_str::<Value>(body).ok()?;
+    let running = v.as_object()?.get("running")?.as_array()?;
+    let names = running
+        .iter()
+        .filter_map(Value::as_object)
+        .filter(|o| o.get("state").and_then(Value::as_str) == Some("ready"))
+        .filter_map(|o| o.get("model").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
+    Some(Resident { names })
+}
+
 /// What the safety read found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Residency {
@@ -733,6 +756,92 @@ fn note_fact(base_url: &str, resident: Option<&Resident>) {
     }
 }
 
+/// llama-swap ttl, 2026-11-30: what the poller last learned from a
+/// llama-swap host's `GET /running`. Kept apart from [`HostFact`]: the
+/// pre-send guard's health read (a 404 on llama-swap) notes "another kind
+/// of server" there, and must not reopen warm-ups to a llama-swap host.
+struct SwapFact {
+    /// The models loaded and ready.
+    ready: Resident,
+    at: Instant,
+}
+
+fn swap_facts() -> &'static std::sync::Mutex<HashMap<String, SwapFact>> {
+    static FACTS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, SwapFact>>> =
+        std::sync::OnceLock::new();
+    FACTS.get_or_init(Default::default)
+}
+
+/// Record what `GET /running` said: `Some` for llama-swap, `None` for a
+/// definitive answer that the host is not llama-swap.
+fn note_swap(base_url: &str, ready: Option<Resident>) {
+    let key = root_url(base_url).to_ascii_lowercase();
+    if let Ok(mut f) = swap_facts().lock() {
+        match ready {
+            Some(ready) => {
+                f.insert(
+                    key,
+                    SwapFact {
+                        ready,
+                        at: Instant::now(),
+                    },
+                );
+            }
+            None => {
+                f.remove(&key);
+            }
+        }
+    }
+}
+
+/// Make the host's llama-swap reading `by` older (tests of a stale fact).
+#[cfg(test)]
+pub(crate) fn age_swap_fact_for_test(base_url: &str, by: Duration) {
+    let key = root_url(base_url).to_ascii_lowercase();
+    if let Some(fact) = swap_facts().lock().unwrap().get_mut(&key) {
+        fact.at = fact.at.checked_sub(by).unwrap();
+    }
+}
+
+/// BLOCKING (worker threads only). llama-swap ttl, 2026-11-30: an in-app
+/// engine behind llama-swap with a `ttl` (say `ttl: 600`) unloads the model
+/// after ten idle minutes, and a warm-up every
+/// [`crate::inapp_warm::WARM_FRESH`] loaded it again ~20 s later (the whole
+/// model reloaded and the prompt prefilled again, at full power). Read
+/// `GET <root>/running`, which
+/// never loads a model (`/v1/models` lists every configured model, loaded or
+/// not, so it cannot say what is resident), and remember which models are
+/// ready. No usable answer leaves the last reading to age out.
+fn read_running(base_url: &str, api_key: Option<&str>, timeout: Duration) {
+    // Under test nothing but loopback is ever contacted.
+    #[cfg(test)]
+    if !is_loopback(base_url) {
+        return;
+    }
+    let Some(client) = client(timeout) else {
+        return;
+    };
+    let mut request = client.get(running_url(base_url));
+    if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let Ok(response) = request.send() else {
+        return;
+    };
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        note_swap(base_url, None);
+        return;
+    }
+    if !status.is_success() {
+        return;
+    }
+    let Ok(body) = response.text() else {
+        return;
+    };
+    note_swap(base_url, parse_running(&body));
+}
+
 fn ip_guarded(ip: std::net::IpAddr) -> bool {
     use std::net::IpAddr;
     match ip {
@@ -873,6 +982,12 @@ const FACT_FRESH: Duration = Duration::from_secs(20);
 /// only when a recent health read says the host is another kind of server,
 /// or Lemonade with the model resident. No reading, or a stale one: no.
 /// Purely in-memory: it never touches the network or the UI thread's time.
+///
+/// llama-swap ttl, 2026-11-30: a host the poller has seen answer
+/// `/running` like llama-swap is treated like Lemonade: a warm-up goes only
+/// while a fresh reading lists the model as `ready`. A warm-up must never be
+/// what loads a model (or reloads one llama-swap just unloaded on its ttl);
+/// normal turns are not gated here and load on demand as before.
 pub(crate) fn warm_allowed(base_url: &str, model: &str) -> bool {
     #[cfg(test)]
     {
@@ -895,6 +1010,14 @@ pub(crate) fn warm_allowed(base_url: &str, model: &str) -> bool {
         }
     }
     let key = root_url(base_url).to_ascii_lowercase();
+    {
+        let Ok(swap) = swap_facts().lock() else {
+            return false;
+        };
+        if let Some(fact) = swap.get(&key) {
+            return fact.at.elapsed() <= FACT_FRESH && fact.ready.has(model);
+        }
+    }
     let Ok(f) = facts().lock() else {
         return false;
     };
@@ -936,7 +1059,9 @@ pub(crate) struct Reading {
 
 /// BLOCKING. The 15 s tick for one engine: `GET /v1/models` for
 /// reachability, then (when it answers) `GET /api/v1/health` to learn
-/// whether it is Lemonade and what is resident. Read-only throughout.
+/// whether it is Lemonade and what is resident; when it is not,
+/// `GET /running` to learn whether it is llama-swap and what is ready (for
+/// [`warm_allowed`]). Read-only throughout.
 pub(crate) fn read_engine(base_url: &str, api_key: Option<&str>, timeout: Duration) -> Reading {
     let reach = match crate::local_model_health::probe_model_endpoint(base_url, api_key, timeout) {
         Ok(()) => Reach::Up,
@@ -951,6 +1076,12 @@ pub(crate) fn read_engine(base_url: &str, api_key: Option<&str>, timeout: Durati
     }
     let resident = match read_health(base_url, api_key, timeout) {
         HealthRead::Lemonade(resident) => Some(resident),
+        // llama-swap ttl, 2026-11-30: not Lemonade; llama-swap? (For
+        // [`warm_allowed`] only; the strip and the send guard are unchanged.)
+        HealthRead::Not => {
+            read_running(base_url, api_key, timeout);
+            None
+        }
         _ => None,
     };
     Reading {
