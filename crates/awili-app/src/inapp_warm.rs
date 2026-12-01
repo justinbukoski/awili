@@ -256,8 +256,9 @@ impl AwiliApp {
         self.work.warm.begin(&key);
         // SAFETY: a warm-up is a chat request. It goes only to a host a recent
         // health read showed to be another kind of server, or Lemonade with the
-        // model resident (never to a host that may load it on demand). This is
-        // a cache lookup: nothing blocks the UI thread.
+        // model resident, or llama-swap with it ready (never to a host that may
+        // load it on demand: llama-swap ttl, 2026-11-30). This is a cache
+        // lookup: nothing blocks the UI thread.
         if !crate::strip::warm_allowed(&engine.base_url, &engine.model) {
             self.work.warm.finish(&key, false, Instant::now());
             return;
